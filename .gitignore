@@ -5,3 +5,11 @@ dist/
 node_modules/
 dist/
 nul
+node_modules/
+frontend/node_modules/
+backend/.venv/
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
