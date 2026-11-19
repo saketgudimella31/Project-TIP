@@ -6,6 +6,8 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.types import TextContent
+from codebase_rag.mcp.prompts import get_prompt_content
 
 
 def create_server(api_url: str = "http://127.0.0.1:8000/api/v1",
@@ -253,6 +255,15 @@ def create_server(api_url: str = "http://127.0.0.1:8000/api/v1",
     @server.resource("tip://health")
     def health_resource() -> dict:
         return request("GET", "/health")
+
+    @server.prompt()
+    def suggest_queries(domain: str = "general") -> str:
+        """Suggest supported local retrieval questions without a model call."""
+        messages = get_prompt_content("suggest_queries", {"domain": domain})
+        return "\n".join(
+            message.content.text for message in messages
+            if isinstance(message.content, TextContent)
+        )
 
     @server.prompt()
     def analyze_repository(repo_id: str, question: str) -> str:

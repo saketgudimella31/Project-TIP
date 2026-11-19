@@ -4,12 +4,14 @@ Server-Sent Events (SSE) routes for real-time task monitoring
 
 import asyncio
 import json
+import logging
+import time
+import uuid
 from typing import Optional, Dict, Any
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from loguru import logger
 
-from codebase_rag.services.tasks import task_queue, TaskStatus
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/sse", tags=["SSE"])
 
@@ -25,6 +27,8 @@ async def stream_task_progress(task_id: str, request: Request):
         task_id: Task ID to monitor
     """
     
+    from codebase_rag.services.tasks import task_queue
+
     async def event_generator():
         connection_id = f"{task_id}_{id(request)}"
         active_connections[connection_id] = {
@@ -129,6 +133,8 @@ async def stream_all_tasks(request: Request, status_filter: Optional[str] = None
         status_filter: Optional status filter (pending, processing, success, failed, cancelled)
     """
     
+    from codebase_rag.services.tasks import task_queue, TaskStatus
+
     async def event_generator():
         connection_id = f"all_tasks_{id(request)}"
         active_connections[connection_id] = {
@@ -250,3 +256,109 @@ async def get_sse_stats():
         })
     
     return stats
+
+
+def create_tip_sse_router(store):
+    """Expose the legacy SSE protocol over TIP's existing persistent task store."""
+    tip_router = APIRouter(prefix="/api/v1/sse", tags=["Real-time Updates"])
+    connections: dict[str, dict] = {}
+    terminal = {"success", "failed", "cancelled"}
+
+    def frame(data):
+        return "data: " + json.dumps(data, ensure_ascii=False) + "\n\n"
+
+    def response(generator):
+        return StreamingResponse(
+            generator, media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @tip_router.get("/task/{task_id}")
+    async def tip_stream_task(task_id: str, request: Request):
+        async def events():
+            connection_id = uuid.uuid4().hex
+            connections[connection_id] = {"task_id": task_id, "started": time.monotonic()}
+            try:
+                yield frame({"type": "connected", "task_id": task_id, "timestamp": time.monotonic()})
+                previous = None
+                while not await request.is_disconnected():
+                    task = await asyncio.to_thread(store.get, task_id)
+                    if task is None:
+                        yield frame({"type": "error", "error": "Task not found", "task_id": task_id})
+                        break
+                    state = (task["status"], task["progress"], task["message"])
+                    if state != previous:
+                        yield frame({
+                            "type": "progress", "task_id": task_id, "status": state[0],
+                            "progress": state[1], "message": state[2], "timestamp": time.monotonic(),
+                        })
+                        previous = state
+                    if task["status"] in terminal:
+                        yield frame({
+                            "type": "completed", "task_id": task_id,
+                            "final_status": task["status"], "final_progress": task["progress"],
+                            "final_message": task["message"], "result": task.get("result"),
+                            "error": task.get("error"), "created_at": task["created_at"],
+                            "started_at": task.get("started_at"),
+                            "completed_at": task.get("completed_at"), "timestamp": time.monotonic(),
+                        })
+                        break
+                    await asyncio.sleep(1)
+            finally:
+                connections.pop(connection_id, None)
+
+        return response(events())
+
+    @tip_router.get("/tasks")
+    async def tip_stream_tasks(request: Request, status_filter: str | None = None):
+        if status_filter not in {None, "pending", "running", "processing", *terminal}:
+            raise HTTPException(422, "Invalid task status filter")
+        status = "running" if status_filter == "processing" else status_filter
+
+        async def events():
+            connection_id = uuid.uuid4().hex
+            connections[connection_id] = {
+                "task_id": "all", "started": time.monotonic(), "status_filter": status_filter,
+            }
+            try:
+                yield frame({"type": "connected", "scope": "all_tasks", "filter": status_filter,
+                             "timestamp": time.monotonic()})
+                previous = {}
+                previous_count = None
+                while not await request.is_disconnected():
+                    listing = await asyncio.to_thread(
+                        store.list_tasks, status, 50, include_result=False,
+                    )
+                    tasks = listing["tasks"]
+                    if len(tasks) != previous_count:
+                        yield frame({"type": "task_count_changed", "total_tasks": len(tasks),
+                                     "filter": status_filter, "timestamp": time.monotonic()})
+                        previous_count = len(tasks)
+                    current = {}
+                    for task in tasks:
+                        identity = task["task_id"]
+                        state = (task["status"], task["progress"], task["message"])
+                        current[identity] = state
+                        if previous.get(identity) != state:
+                            yield frame({
+                                "type": "task_updated", "task_id": identity,
+                                "status": state[0], "progress": state[1], "message": state[2],
+                                "metadata": task.get("metadata", {}), "timestamp": time.monotonic(),
+                            })
+                    previous = current
+                    await asyncio.sleep(2)
+            finally:
+                connections.pop(connection_id, None)
+
+        return response(events())
+
+    @tip_router.get("/stats")
+    async def tip_sse_stats():
+        return {"active_connections": len(connections), "connections": [
+            {"connection_id": identity, "task_id": connection["task_id"],
+             "duration": time.monotonic() - connection["started"],
+             "status_filter": connection.get("status_filter")}
+            for identity, connection in connections.items()
+        ]}
+
+    return tip_router

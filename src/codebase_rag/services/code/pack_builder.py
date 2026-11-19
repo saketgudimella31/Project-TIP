@@ -2,8 +2,10 @@
 Context pack builder for generating context bundles within token budgets
 """
 
+import logging
 from typing import List, Dict, Any, Optional
-from loguru import logger
+
+logger = logging.getLogger(__name__)
 
 
 class PackBuilder:
@@ -12,6 +14,30 @@ class PackBuilder:
     # Category limits (configurable via v0.4 spec)
     DEFAULT_FILE_LIMIT = 8
     DEFAULT_SYMBOL_LIMIT = 12
+
+    @staticmethod
+    def build_character_pack(nodes: List[Dict[str, Any]], budget: int,
+                             stage: str, repo_id: str) -> Dict[str, Any]:
+        """Pack ordered source content using the TIP character-budget contract."""
+        if budget < 1:
+            raise ValueError("Context pack budget must be positive")
+        items = []
+        used = 0
+        for node in nodes:
+            remaining = budget - used
+            if remaining <= 0:
+                break
+            summary = node["content"][:remaining]
+            used += len(summary)
+            items.append({
+                "kind": "CODE", "title": node["title"], "summary": summary,
+                "ref": node["path"],
+                "extra": {"path": node["path"], "budget_unit": "characters"},
+            })
+        return {
+            "items": items, "budget_used": used, "budget_limit": budget,
+            "stage": stage, "repo_id": repo_id, "category_counts": {"CODE": len(items)},
+        }
 
     @staticmethod
     def build_context_pack(

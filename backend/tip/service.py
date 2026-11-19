@@ -22,8 +22,8 @@ from .documents import (
     render_generated_diagrams,
 )
 from .extraction import Extractor, jira_stories, safe_path, source_directory
-from .gateway import QUOTA_EXHAUSTED_CODES, Gateway, GatewayError
-from .models import AnalysisOptions, Artifact, InputContext, SourceType, SupportingInputs
+from .gateway import QUOTA_EXHAUSTED_CODES, Gateway, GatewayError, model_body
+from .models import AnalysisOptions, AnalysisResult, Artifact, InputContext, SourceType, SupportingInputs
 from .storage import Store, now
 from .validation import add_backend_warnings, validate_merged_result, validate_result
 from codebase_rag.services.knowledge.local_store import EmbeddingError
@@ -495,6 +495,7 @@ class TaskManager:
         progress_value = [40]
         progress_lock = threading.Lock()
         request_lock = threading.Lock()
+        cache_hits = [0]
 
         def smaller_batches(batch: list[Artifact]) -> list[list[Artifact]]:
             if len(batch) > 1:
@@ -560,15 +561,32 @@ class TaskManager:
             timeout_attempt = 0
             while True:
                 self.check(task_id)
-                with request_lock:
-                    request_count_holder[0] += 1
-                    batch_coverage["batchRequestNumber"] = request_count_holder[0]
                 rate_limit_delay = None
                 try:
+                    body = model_body(
+                        options.target_application, batch_context, batch,
+                        self.settings, batch_coverage,
+                    )
+                    cache_key = hashlib.sha256(
+                        b"tip-analysis-cache-v2\0"
+                        + self.settings.gateway_url.encode() + b"\0" + body
+                    ).hexdigest()
+                    if self.settings.analysis_cache_enabled:
+                        cached = self.store.cached_analysis(cache_key)
+                        if cached is not None:
+                            result = AnalysisResult.model_validate(cached)
+                            validate_result(result, batch, batch_context, options.target_application)
+                            self.check(task_id)
+                            with request_lock:
+                                cache_hits[0] += 1
+                            return ("complete", (result, sum(len(item.content) for item in batch)))
                     self.gateway_slots.acquire(lambda: self.check(task_id))
                     request_succeeded = False
                     try:
                         self.check(task_id)
+                        with request_lock:
+                            request_count_holder[0] += 1
+                            batch_coverage["batchRequestNumber"] = request_count_holder[0]
                         result = self.gateway.analyze(
                             options.target_application, batch_context, batch,
                             coverage=batch_coverage,
@@ -633,6 +651,8 @@ class TaskManager:
 
             self.check(task_id)
             validate_result(result, batch, batch_context, options.target_application)
+            if self.settings.analysis_cache_enabled:
+                self.store.cache_analysis(cache_key, result.model_dump())
             return ("complete", (result, sum(len(item.content) for item in batch)))
 
         request_count_holder = [0]
@@ -806,6 +826,7 @@ class TaskManager:
         )
         return {
             "analysis": result.model_dump(),
+            "memory_project_id": options.memory_project_id,
             "canonical": canonical,
             "files_processed": extractor.file_count,
             "artifacts_processed": total_artifact_count,
@@ -813,6 +834,13 @@ class TaskManager:
             "files_analyzed": code_file_count,
             "repository_coverage": coverage,
             "repo_id": repository_id,
+            "analysis_efficiency": {
+                "modelRequests": request_count_holder[0], "cachedBatches": cache_hits[0],
+                "completedBatches": successful_batches,
+                "inputTokenBudget": self.settings.model_input_token_budget,
+                "outputTokenReserve": self.settings.model_output_token_reserve,
+                "tokenCounting": "UTF-8 byte upper bound plus framing allowance",
+            },
             "document_url": f"/api/v1/tasks/{task_id}/document",
             "business_document_url": f"/api/v1/tasks/{task_id}/business-document",
             "json_url": f"/api/v1/tasks/{task_id}/analysis",

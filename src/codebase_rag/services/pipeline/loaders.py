@@ -1,5 +1,5 @@
 from typing import Dict, Any
-import aiofiles
+import asyncio
 from pathlib import Path
 from loguru import logger
 
@@ -18,17 +18,15 @@ class FileLoader(DataLoader):
             raise ValueError("source_path is required for FileLoader")
         
         try:
-            async with aiofiles.open(data_source.source_path, 'r', encoding='utf-8') as file:
-                content = await file.read()
-                logger.info(f"Successfully loaded file: {data_source.source_path}")
-                return content
+            content = await asyncio.to_thread(Path(data_source.source_path).read_text, encoding="utf-8")
+            logger.info(f"Successfully loaded file: {data_source.source_path}")
+            return content
         except UnicodeDecodeError:
             # try other encodings
             try:
-                async with aiofiles.open(data_source.source_path, 'r', encoding='gbk') as file:
-                    content = await file.read()
-                    logger.info(f"Successfully loaded file with GBK encoding: {data_source.source_path}")
-                    return content
+                content = await asyncio.to_thread(Path(data_source.source_path).read_text, encoding="gbk")
+                logger.info(f"Successfully loaded file with GBK encoding: {data_source.source_path}")
+                return content
             except Exception as e:
                 logger.error(f"Failed to load file with multiple encodings: {e}")
                 raise
@@ -87,8 +85,7 @@ class DocumentLoader(DataLoader):
     
     async def _load_text_file(self, file_path: str) -> str:
         """load pure text file"""
-        async with aiofiles.open(file_path, 'r', encoding='utf-8') as file:
-            return await file.read()
+        return await asyncio.to_thread(Path(file_path).read_text, encoding="utf-8")
     
     async def _load_pdf_file(self, file_path: str) -> str:
         """load PDF file"""
@@ -118,9 +115,9 @@ class DocumentLoader(DataLoader):
     async def _load_word_file(self, file_path: str) -> str:
         """load Word file"""
         try:
-            import python_docx
+            import docx
             
-            doc = python_docx.Document(file_path)
+            doc = docx.Document(file_path)
             text = ""
             for paragraph in doc.paragraphs:
                 text += paragraph.text + "\n"
@@ -146,8 +143,7 @@ class CodeLoader(DataLoader):
     async def load(self, data_source: DataSource) -> str:
         """load code file"""
         try:
-            async with aiofiles.open(data_source.source_path, 'r', encoding='utf-8') as file:
-                content = await file.read()
+            content = await asyncio.to_thread(Path(data_source.source_path).read_text, encoding="utf-8")
                 
             # add code specific metadata
             path = Path(data_source.source_path)
@@ -201,10 +197,9 @@ class SQLLoader(DataLoader):
         """load SQL file or content"""
         if data_source.source_path:
             try:
-                async with aiofiles.open(data_source.source_path, 'r', encoding='utf-8') as file:
-                    content = await file.read()
-                    logger.info(f"Successfully loaded SQL file: {data_source.source_path}")
-                    return content
+                content = await asyncio.to_thread(Path(data_source.source_path).read_text, encoding="utf-8")
+                logger.info(f"Successfully loaded SQL file: {data_source.source_path}")
+                return content
             except Exception as e:
                 logger.error(f"Failed to load SQL file {data_source.source_path}: {e}")
                 raise

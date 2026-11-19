@@ -2,24 +2,25 @@ import base64
 import hashlib
 import hmac
 import json
-import logging
 import math
 import re
 import time
 import uuid
+import logging
 
+from pydantic import ValidationError
+
+from .validation import validate_result
+
+logger = logging.getLogger(__name__)
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import httpx
-from pydantic import ValidationError
 
 from .config import Settings
 from .models import AnalysisResult, Artifact, InputContext
-from .validation import validate_result
-
-logger = logging.getLogger(__name__)
 PROMPTS = Path(__file__).with_name("prompts")
 QUOTA_EXHAUSTED_CODES = frozenset({
     "billing_hard_limit_reached",
@@ -28,6 +29,33 @@ QUOTA_EXHAUSTED_CODES = frozenset({
     "quota_exceeded",
     "quota_exhausted",
 })
+
+CLASS_COVERAGE_WARNING = (
+    "Some model-reported analyzed methods or branches were absent from the corresponding "
+    "discovered list and were excluded from coverage counts. Review the affected classes."
+)
+
+def check_token_budget(request: dict, settings: Settings) -> int:
+    # Byte-level tokenizers use at most one token per UTF-8 byte. This conservative
+    # bound needs no tokenizer download on corporate/offline installations.
+    tokens = 32 + sum(
+        16 + len(message["content"].encode("utf-8"))
+        for message in request["messages"]
+    )
+    budget = settings.model_input_token_budget
+    if settings.model_context_token_limit is not None:
+        budget = min(
+            budget, settings.model_context_token_limit - request["max_tokens"],
+        )
+    if tokens > budget:
+        raise ValueError(
+            "Model input exceeds the configured context limit: "
+            f"{tokens:,} conservative input-token bound exceeds "
+            f"TIP_MODEL_INPUT_TOKEN_BUDGET={settings.model_input_token_budget:,}. "
+            f"Effective input allowance after any context/output reserve: {budget:,}. "
+            "No evidence was silently truncated."
+        )
+    return tokens
 
 
 class GatewayError(ValueError):
@@ -173,13 +201,21 @@ def model_body(target: str, context: InputContext, artifacts: list[Artifact],
         **evidence,
         "Evidence_Source_Manifest": [
             artifact.model_dump(include={
-                "sourceType", "sourceName", "filePath", "externalId", "worksheet", "row",
+                "sourceType",
+                "sourceName",
+                "filePath",
+                "externalId",
+                "worksheet",
+                "row",
             })
             for artifact in artifacts
         ],
     }
     if coverage:
-        payload["Repository_Coverage"] = coverage
+        payload["Repository_Coverage"] = {
+            key: value for key, value in coverage.items()
+            if key != "batchRequestNumber"
+        }
     content = json.dumps(payload, ensure_ascii=False)
     prompt_issue = prompt_file_issue()
     if prompt_issue:
@@ -197,7 +233,7 @@ def model_body(target: str, context: InputContext, artifacts: list[Artifact],
     request = {
         "model": settings.gateway_model,
         "temperature": 0.1,
-        "max_tokens": 12000,
+        "max_tokens": settings.model_output_token_reserve,
         "response_format": {"type": "json_object"},
         "stream": False,
         "messages": [],
@@ -217,6 +253,7 @@ def model_body(target: str, context: InputContext, artifacts: list[Artifact],
             + content
         )},
     ]
+    check_token_budget(request, settings)
     return json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 _ABSENT_SINGLETON_DIAGRAM = {
@@ -228,11 +265,6 @@ _ABSENT_SINGLETON_DIAGRAM = {
     "reason": "Not evidenced in the supplied artifacts.",
 }
 
-CLASS_COVERAGE_WARNING = (
-    "Some model-reported analyzed methods or branches were absent from the corresponding "
-    "discovered list and were excluded from coverage counts. Review the affected classes."
-)
-
 
 def normalize_model_result(result: dict) -> dict:
     analysis_scope = result.get("analysisScope")
@@ -240,14 +272,8 @@ def normalize_model_result(result: dict) -> dict:
     if isinstance(analysis_scope, dict):
         incorrect_name = "analyzedSupportingartifacts"
         correct_name = "analyzedSupportingArtifacts"
-
-        if (
-            incorrect_name in analysis_scope
-            and correct_name not in analysis_scope
-        ):
-            analysis_scope[correct_name] = analysis_scope.pop(
-                incorrect_name
-            )
+        if incorrect_name in analysis_scope and correct_name not in analysis_scope:
+            analysis_scope[correct_name] = analysis_scope.pop(incorrect_name)
 
     coverage = result.get("classCoverage")
     repaired = False
@@ -263,8 +289,12 @@ def normalize_model_result(result: dict) -> dict:
                 discovered = item.get(discovered_key, [])
                 analyzed = item.get(analyzed_key, [])
                 if not (
-                    isinstance(discovered, list) and isinstance(analyzed, list)
-                    and all(isinstance(value, str) for value in [*discovered, *analyzed])
+                    isinstance(discovered, list)
+                    and isinstance(analyzed, list)
+                    and all(
+                        isinstance(value, str)
+                        for value in [*discovered, *analyzed]
+                    )
                 ):
                     continue
                 retained = [value for value in analyzed if value in discovered]
@@ -277,6 +307,7 @@ def normalize_model_result(result: dict) -> dict:
                     "ANALYZED", "PASSIVE_DATA_STRUCTURE", "REVIEW_REQUIRED",
                 ):
                     item["analysisStatus"] = "REVIEW_REQUIRED"
+
     if repaired and isinstance(result.get("warnings"), list):
         if CLASS_COVERAGE_WARNING not in result["warnings"]:
             result["warnings"].append(CLASS_COVERAGE_WARNING)
@@ -349,31 +380,40 @@ class Gateway:
     ) -> AnalysisResult:
         body = model_body(target, context, artifacts, self.settings, coverage)
         original_request = json.loads(body)
+
         for attempt in range(3):
             result = self._send(body)
             if result.get("status") == "ERROR":
                 raise GatewayError(
                     "Model reported an analysis error; no result was published"
                 )
+
             try:
-                analysis = AnalysisResult.model_validate(normalize_model_result(result))
+                analysis = AnalysisResult.model_validate(
+                    normalize_model_result(result)
+                )
                 validate_result(analysis, artifacts, context, target)
             except (ValidationError, ValueError) as error:
                 if isinstance(error, ValidationError):
                     details = "; ".join(
                         f"{'.'.join(map(str, item['loc']))}: {item['msg']}"
-                        for item in error.errors(include_input=False, include_url=False)[:5]
+                        for item in error.errors(
+                            include_input=False, include_url=False
+                        )[:5]
                     )
                 else:
                     details = str(error)
+
                 if attempt == 2:
                     raise GatewayError(
                         "Model output failed validation after two correction attempts: "
                         f"{details[:2000]} No report was published."
                     ) from error
+
                 logger.warning(
                     "Model output validation failed; requesting correction %s of 2: %s",
-                    attempt + 1, details[:2000],
+                    attempt + 1,
+                    details[:2000],
                 )
                 request = json.loads(json.dumps(original_request))
                 request["messages"][1]["content"] = (
@@ -386,19 +426,29 @@ class Gateway:
                     "a citation. Validation error: " + details[:2000] + "\n"
                     + original_request["messages"][1]["content"]
                 )
-                if sum(len(message["content"]) for message in request["messages"]) > self.settings.max_model_characters:
+
+                if (
+                    sum(len(message["content"]) for message in request["messages"])
+                    > self.settings.max_model_characters
+                ):
                     raise GatewayError(
                         "Model output failed validation and correction would exceed the context "
                         f"limit: {details[:2000]} Reduce the analysis batch size."
                     ) from error
-                body = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
+
+                check_token_budget(request, self.settings)
+                body = json.dumps(
+                    request, ensure_ascii=False, separators=(",", ":")
+                ).encode()
                 continue
+
             if attempt:
                 analysis.warnings.append(
                     "TIP regenerated a model batch after schema or evidence validation failed; "
                     "the corrected response passed validation. Human review is still required."
                 )
             return analysis
+
         raise RuntimeError("Model validation loop ended without a result")
 
     def complete_json(
@@ -447,6 +497,7 @@ class Gateway:
         return self._send(body)
 
     def _send(self, body: bytes) -> dict:
+        check_token_budget(json.loads(body), self.settings)
         if not self.settings.gateway_url:
             raise ValueError(
                 "TIP_GATEWAY_URL is not configured with "

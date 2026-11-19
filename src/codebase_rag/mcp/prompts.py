@@ -57,7 +57,7 @@ def get_prompt_content(name: str, arguments: Dict[str, str]) -> List[PromptMessa
             ],
             "code": [
                 "Show me Python functions for data processing",
-                "Find code examples for Neo4j integration",
+                "Find code examples for SQLite integration",
                 "What are the main classes?"
             ],
             "memory": [
@@ -74,11 +74,11 @@ def get_prompt_content(name: str, arguments: Dict[str, str]) -> List[PromptMessa
 {chr(10).join(f"• {s}" for s in domain_suggestions)}
 
 Available query modes:
-• hybrid: Graph + vector search (recommended)
-• graph_only: Graph relationships only
-• vector_only: Vector similarity only
+• hybrid: Keyword + vector search (recommended)
+• keyword: SQLite full-text search
+• vector: Local vector similarity search
 
-You can use query_knowledge tool with these questions."""
+You can use query_knowledge with an explicit project scope and cite retrieved sources."""
 
         return [
             PromptMessage(

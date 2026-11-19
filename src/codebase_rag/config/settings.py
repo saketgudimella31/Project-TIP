@@ -115,5 +115,16 @@ class Settings(BaseSettings):
         extra = "ignore"  # Ignore extra fields to avoid validation errors
 
 
-# Global settings instance
-settings = Settings()
+def get_local_settings():
+    """Use TIP_* settings for the shared SQLite runtime."""
+    from tip.config import Settings as TIPSettings
+
+    return TIPSettings()
+
+
+def __getattr__(name):
+    if name == "settings":
+        value = Settings()
+        globals()[name] = value
+        return value
+    raise AttributeError(name)

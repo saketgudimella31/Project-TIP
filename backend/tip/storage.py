@@ -44,6 +44,11 @@ class Store:
                     created_at TEXT, document BLOB, business_document BLOB,
                     canonical_json BLOB, qtest_xlsx BLOB
                 );
+                CREATE TABLE IF NOT EXISTS analysis_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    result_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS artifacts (
                     id INTEGER PRIMARY KEY, repo_id TEXT NOT NULL,
                     ref TEXT NOT NULL, artifact TEXT NOT NULL,
@@ -193,6 +198,13 @@ class Store:
                 analysis = result.get("analysis")
                 if isinstance(analysis, dict):
                     self._persist_analysis(db, task_id, analysis)
+                    project_id = result.get("memory_project_id")
+                    if project_id:
+                        if self.knowledge is None or self.knowledge.path != self.path:
+                            raise ValueError("Project memory requires the local knowledge database")
+                        result["draft_memories"] = self.knowledge.save_draft_requirements(
+                            db, project_id, task_id, analysis,
+                        )
                 db.execute(
                     "UPDATE tasks SET body=?, status=?, created_at=?, document=?, "
                     "business_document=?, canonical_json=?, qtest_xlsx=? WHERE id=?",
@@ -358,12 +370,27 @@ class Store:
                     db.execute("DELETE FROM rag_chunks WHERE scope=?", (scope,))
                     db.execute("DELETE FROM rag_snapshots WHERE scope=?", (scope,))
                 db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+            db.execute("DELETE FROM analysis_cache")
 
         return {
             "deleted_count": len(task_ids),
             "active_count": active_count,
             "deleted_task_ids": task_ids,
         }
+
+    def cached_analysis(self, cache_key: str) -> dict | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT result_json FROM analysis_cache WHERE cache_key=?", (cache_key,),
+            ).fetchone()
+        return json.loads(row["result_json"]) if row else None
+
+    def cache_analysis(self, cache_key: str, result: dict):
+        with self.connect() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO analysis_cache VALUES (?, ?, ?)",
+                (cache_key, json.dumps(result, ensure_ascii=False), now()),
+            )
 
     def index(
         self, repo_id: str, artifacts: list[Artifact], replace: bool = True, *,

@@ -13,7 +13,6 @@ from enum import Enum
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from loguru import logger
-from codebase_rag.config import settings
 
 from .task_queue import TaskResult, TaskStatus
 
@@ -38,6 +37,8 @@ class Task:
     priority: int = 0
     
     def to_dict(self) -> Dict[str, Any]:
+        from codebase_rag.config import settings
+
         data = asdict(self)
         data['type'] = self.type.value
         data['status'] = self.status.value
@@ -351,5 +352,37 @@ class TaskStorage:
             conn.commit()
             return cursor.rowcount
 
-# global storage instance
-task_storage = TaskStorage() 
+class SQLiteTaskView:
+    """Query TIP task records without creating a second task database."""
+
+    statuses = ("pending", "running", "success", "failed", "cancelled")
+
+    def __init__(self, store):
+        self.store = store
+
+    def list(self, status=None, limit=100, include_result=True):
+        if status is not None and status not in self.statuses:
+            raise ValueError("Unknown task status")
+        if not 1 <= limit <= 1000:
+            raise ValueError("Task limit must be between 1 and 1000")
+        return self.store.list_tasks(status, limit, include_result=include_result)
+
+    def get(self, task_id):
+        task = self.store.get(task_id)
+        if task is None:
+            raise KeyError(task_id)
+        return task
+
+    def counts(self):
+        return {
+            status: self.list(status, limit=1, include_result=False)["total_count"]
+            for status in self.statuses
+        }
+
+
+def __getattr__(name):
+    if name == "task_storage":
+        storage = TaskStorage()
+        globals()[name] = storage
+        return storage
+    raise AttributeError(name)

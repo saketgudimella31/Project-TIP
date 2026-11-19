@@ -20,6 +20,25 @@ class TaskStatus(Enum):
     FAILED = "failed"
     CANCELLED = "cancelled"
 
+
+class LocalTaskQueue:
+    """Use TIP's bounded executor and persistent queue instead of another worker."""
+
+    def __init__(self, manager):
+        from .task_storage import SQLiteTaskView
+
+        self.manager = manager
+        self.storage = SQLiteTaskView(manager.store)
+
+    def stats(self):
+        return {
+            "counts": self.storage.counts(),
+            "max_concurrent_tasks": self.manager.settings.max_concurrent_tasks,
+        }
+
+    def cancel(self, task_id):
+        return self.manager.cancel(task_id)
+
 @dataclass
 class TaskResult:
     task_id: str
@@ -499,8 +518,16 @@ class TaskQueue:
         except Exception as e:
             logger.error(f"Failed to notify WebSocket clients: {e}")
 
-# global task queue instance
-task_queue = TaskQueue()
+def _legacy_queue():
+    if "task_queue" not in globals():
+        globals()["task_queue"] = TaskQueue()
+    return globals()["task_queue"]
+
+
+def __getattr__(name):
+    if name == "task_queue":
+        return _legacy_queue()
+    raise AttributeError(name)
 
 # convenience function
 async def submit_document_processing_task(
@@ -510,7 +537,7 @@ async def submit_document_processing_task(
     **kwargs
 ) -> str:
     """submit document processing task"""
-    return await task_queue.submit_task(
+    return await _legacy_queue().submit_task(
         task_func=service_method,
         task_args=args,
         task_kwargs=kwargs,
@@ -525,7 +552,7 @@ async def submit_directory_processing_task(
     **kwargs
 ) -> str:
     """submit directory processing task"""
-    return await task_queue.submit_task(
+    return await _legacy_queue().submit_task(
         task_func=service_method,
         task_args=(directory_path,),
         task_kwargs=kwargs,

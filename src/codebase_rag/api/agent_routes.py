@@ -1,111 +1,78 @@
-"""FastAPI routes exposing the unified LlamaIndex agent workflow."""
+"""Local agent-compatible routes backed by TIP's knowledge store and gateway."""
 
-from __future__ import annotations
+import logging
+import sqlite3
+import httpx
 
-from typing import Any, Dict, List, Optional
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from fastapi import APIRouter, HTTPException, Path
-from pydantic import BaseModel, Field
+from codebase_rag.services.knowledge.local_store import LocalKnowledge
+from codebase_rag.services.agents import AgentSessionManager
+from codebase_rag.services.agents.base import NoAgentEvidence
 
-from codebase_rag.services.agents import agent_session_manager
-
-
-router = APIRouter(prefix="/agent", tags=["Agent Orchestration"])
-
-
-class SessionSummary(BaseModel):
-    session_id: str
-    project_id: str
-    metadata: Dict[str, Any] = Field(default_factory=dict)
-    turns: int = 0
-    tool_events: int = 0
+logger = logging.getLogger(__name__)
 
 
 class CreateSessionRequest(BaseModel):
-    project_id: str = Field(..., description="Project identifier used for retrieval and memory scoping.")
-    metadata: Optional[Dict[str, Any]] = Field(default=None, description="Optional metadata stored alongside the session.")
-
-
-class CreateSessionResponse(SessionSummary):
-    pass
+    model_config = ConfigDict(extra="forbid")
+    project_id: str = Field(min_length=1, max_length=200)
+    metadata: dict = Field(default_factory=dict)
 
 
 class AgentMessageRequest(BaseModel):
-    message: str = Field(..., description="User message to send to the orchestrator agent.")
-    auto_save_memories: bool = Field(
-        default=False,
-        description="If True, the memory extraction tool will persist high-confidence memories automatically.",
-    )
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(min_length=1, max_length=5000)
+    auto_save_memories: bool = False
 
 
-class AgentMessageResponse(BaseModel):
-    session_id: str
-    reply: str
-    tool_events: List[Dict[str, Any]] = Field(default_factory=list)
-    task: Dict[str, Any] = Field(default_factory=dict)
-    chat_history: List[Dict[str, str]] = Field(default_factory=list)
+def create_local_agent_router(knowledge: LocalKnowledge, gateway) -> APIRouter:
+    router = APIRouter(prefix="/api/v1/agent", tags=["Local RAG Agent"])
+    sessions = AgentSessionManager(knowledge, gateway)
 
+    @router.post("/sessions", status_code=201)
+    def create_session(data: CreateSessionRequest):
+        return knowledge.create_agent_session(data.project_id, data.metadata)
 
-class SessionStateResponse(BaseModel):
-    session_id: str
-    project_id: str
-    metadata: Dict[str, Any]
-    chat_history: List[Dict[str, str]]
-    tool_events: List[Dict[str, Any]]
-    task_trace: List[Dict[str, Any]]
+    @router.get("/sessions")
+    def list_sessions(project_id: str | None = None):
+        return {"sessions": knowledge.list_agent_sessions(project_id)}
 
+    @router.get("/sessions/{session_id}")
+    def get_session(session_id: str):
+        try:
+            return knowledge.agent_session(session_id)
+        except KeyError as error:
+            raise HTTPException(404, "Agent session was not found") from error
 
-@router.post("/sessions", response_model=CreateSessionResponse)
-async def create_agent_session(payload: CreateSessionRequest) -> Dict[str, Any]:
-    """Create a new agent session scoped to the provided project."""
+    @router.delete("/sessions/{session_id}")
+    def close_session(session_id: str):
+        try:
+            knowledge.close_agent_session(session_id)
+        except KeyError as error:
+            raise HTTPException(404, "Agent session was not found") from error
+        return {"status": "closed", "session_id": session_id}
 
-    return await agent_session_manager.create_session(
-        project_id=payload.project_id,
-        metadata=payload.metadata,
-    )
+    @router.post("/sessions/{session_id}/messages")
+    def send_message(data: AgentMessageRequest, session_id: str):
+        if data.auto_save_memories:
+            raise HTTPException(
+                422, "Automatic agent memory extraction is disabled; use the explicit memory extraction endpoint",
+            )
+        try:
+            return sessions.process_message(session_id, data.message)
+        except KeyError as error:
+            raise HTTPException(404, "Agent session was not found") from error
+        except ValidationError as error:
+            raise HTTPException(502, "Agent response failed the required JSON schema") from error
+        except NoAgentEvidence as error:
+            raise HTTPException(404, str(error)) from error
+        except ValueError as error:
+            raise HTTPException(502, str(error)) from error
+        except httpx.HTTPError as error:
+            raise HTTPException(502, "AI gateway is unreachable; check connectivity and configuration") from error
+        except (RuntimeError, ImportError, sqlite3.Error) as error:
+            logger.exception("Local agent operation failed")
+            raise HTTPException(503, "Local agent is unavailable; check backend configuration") from error
 
-
-@router.get("/sessions", response_model=Dict[str, List[SessionSummary]])
-async def list_agent_sessions() -> Dict[str, List[SessionSummary]]:
-    """List all active agent sessions."""
-
-    sessions = await agent_session_manager.list_sessions()
-    return {"sessions": sessions}
-
-
-@router.get("/sessions/{session_id}", response_model=SessionStateResponse)
-async def get_agent_session(session_id: str = Path(..., description="Session identifier")) -> Dict[str, Any]:
-    """Fetch detailed state for a specific session."""
-
-    try:
-        return await agent_session_manager.get_session_state(session_id)
-    except KeyError as exc:  # pragma: no cover - defensive
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@router.delete("/sessions/{session_id}")
-async def close_agent_session(session_id: str = Path(..., description="Session identifier")) -> Dict[str, str]:
-    """Terminate an existing agent session."""
-
-    await agent_session_manager.close_session(session_id)
-    return {"status": "closed", "session_id": session_id}
-
-
-@router.post("/sessions/{session_id}/messages", response_model=AgentMessageResponse)
-async def send_agent_message(
-    payload: AgentMessageRequest,
-    session_id: str = Path(..., description="Session identifier"),
-) -> Dict[str, Any]:
-    """Send a message to the orchestrator agent and obtain the response."""
-
-    try:
-        return await agent_session_manager.process_message(
-            session_id=session_id,
-            message=payload.message,
-            auto_save_memories=payload.auto_save_memories,
-        )
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except AttributeError as exc:  # pragma: no cover - unexpected agent shape
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
+    return router

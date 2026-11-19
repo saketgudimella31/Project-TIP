@@ -77,6 +77,7 @@ pyproject.toml
 ../src/codebase_rag/services/utils/metrics.py
 ../src/codebase_rag/services/utils/ranker.py
 tests/test_batching.py
+tests/test_qtest_upload.py
 tests/test_rag_replacement.py
 tests/test_workflow.py
 tip/__init__.py
@@ -87,13 +88,15 @@ tip/documents.py
 tip/extraction.py
 tip/gateway.py
 tip/models.py
-tip/neo4j_store.py
 tip/outputs.py
+tip/qtest.py
 tip/rag_routes.py
 tip/render-mermaid.mjs
+tip/replacement.py
 tip/service.py
 tip/storage.py
-tip/test_batching.py
+tip/test_workflow.py
+tip/text_utils.py
 tip/validation.py
 tip/prompts/system.txt
 tip_backend.egg-info/PKG-INFO

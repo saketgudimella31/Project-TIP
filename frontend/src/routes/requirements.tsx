@@ -258,6 +258,12 @@ export function RequirementsPanel({
                   onChange={(e) => setOptions({ ...options, target_application: e.target.value })} />
               </div>
               <div className="space-y-2">
+                <Label htmlFor="memory-project-id">Project ID for draft memories (optional)</Label>
+                <Input id="memory-project-id" maxLength={200} value={options.memory_project_id ?? ''}
+                  onChange={(e) => setOptions({ ...options, memory_project_id: e.target.value || undefined })} />
+                <p className="text-sm text-muted-foreground">Use the same explicit ID for this project. Draft requirements are saved locally; leave blank to disable saving.</p>
+              </div>
+              <div className="space-y-2">
                 <Label htmlFor="analysis-mode">Scope</Label>
                 <Select id="analysis-mode" value={options.analysis_mode}
                   onChange={(e) => setOptions({ ...options, analysis_mode: e.target.value as AnalysisOptions['analysis_mode'] })}>
@@ -327,30 +333,22 @@ export function RequirementsPanel({
                     value={options.selected_path ?? ''} onChange={(e) => setOptions({ ...options, selected_path: e.target.value || undefined })} />
                 </div>
                 <div className="space-y-2 md:col-span-2">
-                  <Label htmlFor="analysis-focus">What should the analysis prioritize? (optional)</Label>
+                  <Label htmlFor="analysis-focus">Analysis focus (recommended for large repositories)</Label>
                   <Input id="analysis-focus" maxLength={2000}
-                    placeholder="e.g. daily debit rejection flow, validation rules, error handling"
+                    placeholder="e.g. order status, authentication, payment flows"
                     value={options.focus ?? ''}
                     onChange={(e) => setOptions({ ...options, focus: e.target.value || undefined })} />
-                  <p className="text-sm text-muted-foreground">
-                    Add a feature, workflow, or business question to guide the analysis. This does not filter files:
-                    all readable files in the selected scope are still analyzed.
-                  </p>
                 </div>
               </div>}
               {codeSource === 'local' && <div className="space-y-2">
                 <Label htmlFor="local-path">Server path inside the configured allowed root</Label>
                 <Input id="local-path" required value={options.local_path ?? ''}
                   onChange={(e) => setOptions({ ...options, local_path: e.target.value })} />
-                <Label htmlFor="local-analysis-focus">What should the analysis prioritize? (optional)</Label>
+                <Label htmlFor="local-analysis-focus">Analysis focus (recommended for large directories)</Label>
                 <Input id="local-analysis-focus" maxLength={2000}
-                  placeholder="e.g. daily debit rejection flow, validation rules, error handling"
+                  placeholder="e.g. order status, authentication, payment flows"
                   value={options.focus ?? ''}
                   onChange={(e) => setOptions({ ...options, focus: e.target.value || undefined })} />
-                <p className="text-sm text-muted-foreground">
-                  Use a feature, workflow, or business question as guidance. All readable files in the selected
-                  directory are still analyzed.
-                </p>
               </div>}
             </CardContent>
           </Card>
@@ -363,7 +361,7 @@ export function RequirementsPanel({
                   formats="DOCX, PDF, TXT, MD" accept=".docx,.pdf,.txt,.md" icon={FileText}
                   files={uploads.design_files}
                   onChange={(files) => setUploads({ ...uploads, design_files: files })} />
-                <FileUpload id="requirements-files" title="Requirements spreadsheet" action="Upload Excel"
+                <FileUpload id="requirements-files" title="Requirements" action="Upload Excel"
                   compact
                   formats="XLSX, XLS" accept=".xlsx,.xls" icon={Sheet}
                   files={uploads.requirements_files}

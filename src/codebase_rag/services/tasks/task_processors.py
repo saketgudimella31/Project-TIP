@@ -12,6 +12,43 @@ from loguru import logger
 
 from .task_storage import TaskType, Task
 
+
+class LocalPipelineProcessor:
+    """Run real local ETL with TIP storage, not the legacy simulated processors."""
+
+    def __init__(self, store, knowledge):
+        self.store = store
+        self.knowledge = knowledge
+
+    async def process_content(self, *, name, content, source_type, metadata, persist=False, scope=None):
+        from codebase_rag.services.pipeline.base import DataSourceType
+        from codebase_rag.services.pipeline.pipeline import KnowledgePipeline
+        from codebase_rag.services.pipeline.storers import SQLiteStorer
+
+        if persist:
+            if not scope:
+                raise ValueError("A local knowledge scope is required when persist=true")
+            if self.store.retrieve(scope, limit=1):
+                raise ValueError("Cannot persist transformed chunks into a source repository scope")
+        pipeline = KnowledgePipeline(
+            storer=SQLiteStorer(self.knowledge, scope) if persist else None,
+        )
+        # LocalKnowledge generates the configured local vectors once during storage.
+        result = await pipeline.process_content(
+            content, name, DataSourceType(source_type), metadata,
+            generate_embeddings=False, persist=persist,
+        )
+        if not result.success:
+            raise ValueError(result.error_message or "RAG pipeline transformation failed")
+        return {
+            "success": True, "source_id": result.source_id,
+            "chunks": [chunk.model_dump(mode="json") for chunk in result.chunks],
+            "relations": [relation.model_dump(mode="json") for relation in result.relations],
+            "metadata": result.metadata, "persisted": persist,
+            "scope": scope if persist else None,
+        }
+
+
 class TaskProcessor(ABC):
     """task processor base class"""
     

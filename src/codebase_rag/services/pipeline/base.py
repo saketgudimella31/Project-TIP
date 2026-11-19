@@ -109,6 +109,11 @@ class DataTransformer(ABC):
 
 class DataStorer(ABC):
     """data storer abstract base class"""
+
+    async def store_result(self, result: ProcessingResult) -> Dict[str, Any]:
+        chunks = await self.store_chunks(result.chunks)
+        relations = await self.store_relations(result.relations)
+        return {"chunks": chunks, "relations": relations}
     
     @abstractmethod
     async def store_chunks(self, chunks: List[ProcessedChunk]) -> Dict[str, Any]:

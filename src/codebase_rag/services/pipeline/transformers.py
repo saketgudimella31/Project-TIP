@@ -1048,7 +1048,7 @@ class SQLTransformer(DataTransformer):
     async def transform(self, data_source: DataSource, content: str) -> ProcessingResult:
         """transform SQL to chunks and relations"""
         try:
-            from ..sql_parser import sql_analyzer
+            from ..sql.sql_parser import sql_analyzer
             
             chunks = []
             relations = []
@@ -1061,7 +1061,9 @@ class SQLTransformer(DataTransformer):
                     continue
                 
                 # parse SQL
-                parse_result = sql_analyzer.parse_sql(sql)
+                parse_result = sql_analyzer.parse_sql(
+                    sql, data_source.metadata.get("dialect", "mysql"),
+                )
                 
                 if parse_result.parsed_successfully:
                     # create SQL chunk
@@ -1084,6 +1086,8 @@ class SQLTransformer(DataTransformer):
                     # extract table relations
                     table_relations = self._extract_table_relations(data_source, parse_result)
                     relations.extend(table_relations)
+                else:
+                    raise ValueError(f"SQL statement {i + 1} could not be parsed; no chunks were stored")
             
             return ProcessingResult(
                 source_id=data_source.id,

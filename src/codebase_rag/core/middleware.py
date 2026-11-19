@@ -1,25 +1,21 @@
-"""
-Middleware configuration module
-"""
+"""Local REST request policy shared by TIP and the RAG entry point."""
 
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.middleware.gzip import GZipMiddleware
+from urllib.parse import urlsplit
 
-from codebase_rag.config import settings
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 
 def setup_middleware(app: FastAPI) -> None:
-    """set application middleware"""
-    
-    # CORS middleware
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=settings.cors_origins,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
-    
-    # Gzip compression middleware
-    app.add_middleware(GZipMiddleware, minimum_size=1000) 
+    @app.middleware("http")
+    async def local_only(request: Request, call_next):
+        host = request.headers.get("host", "").split(":")[0]
+        if host not in {"localhost", "127.0.0.1", "testserver"}:
+            return JSONResponse({"detail": "Local-only service: use localhost"}, status_code=403)
+        origin = request.headers.get("origin")
+        if origin and urlsplit(origin).hostname not in {"localhost", "127.0.0.1"}:
+            return JSONResponse({"detail": "Cross-site requests are not allowed"}, status_code=403)
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Cache-Control"] = "no-store"
+        return response

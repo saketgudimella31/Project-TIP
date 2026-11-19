@@ -18,11 +18,13 @@ class KnowledgePipeline:
                  embedding_generator=None,
                  default_storer="hybrid",
                  chunk_size: int = 512,
-                 chunk_overlap: int = 50):
-        self.embedding_generator = embedding_generator or get_default_embedding_generator()
+                 chunk_overlap: int = 50,
+                 storer=None):
+        self.embedding_generator = embedding_generator
         self.default_storer = default_storer
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
+        self.storer = storer
         
         # processing statistics
         self.stats = {
@@ -68,6 +70,7 @@ class KnowledgePipeline:
                                 data_source: DataSource,
                                 storer_name: Optional[str] = None,
                                 generate_embeddings: bool = True,
+                                persist: bool = True,
                                 **kwargs) -> ProcessingResult:
         """process single data source - core ETL process"""
         
@@ -92,7 +95,7 @@ class KnowledgePipeline:
             processing_result = await transformer.transform(data_source, content)
             
             if not processing_result.success:
-                raise Exception(processing_result.error_message or "Transformation failed")
+                raise ValueError(processing_result.error_message or "Transformation failed")
             
             logger.info(f"Generated {len(processing_result.chunks)} chunks and {len(processing_result.relations)} relations")
             
@@ -101,21 +104,19 @@ class KnowledgePipeline:
                 logger.debug(f"Step 3: Generating embeddings for {data_source.name}")
                 await self._generate_embeddings_for_chunks(processing_result.chunks)
                 logger.info(f"Generated embeddings for {len(processing_result.chunks)} chunks")
+
+            if not persist:
+                self.stats["successful_sources"] += 1
+                self.stats["total_chunks"] += len(processing_result.chunks)
+                self.stats["total_relations"] += len(processing_result.relations)
+                return processing_result
             
             # Step 4: Store - store data
             logger.debug(f"Step 4: Storing data for {data_source.name}")
             storer_name = storer_name or self.default_storer
-            storer = storer_registry.get_storer(storer_name)
-            
-            # parallel store chunks and relations
-            store_chunks_task = storer.store_chunks(processing_result.chunks)
-            store_relations_task = storer.store_relations(processing_result.relations)
-            
-            chunks_result, relations_result = await asyncio.gather(
-                store_chunks_task, 
-                store_relations_task,
-                return_exceptions=True
-            )
+            storer = self.storer or storer_registry.get_storer(storer_name)
+            stored = await storer.store_result(processing_result)
+            chunks_result, relations_result = stored["chunks"], stored["relations"]
             
             # process storage results
             storage_success = True
@@ -156,13 +157,16 @@ class KnowledgePipeline:
                 processing_result.success = False
                 processing_result.error_message = "; ".join(storage_errors)
             
-            logger.info(f"Successfully processed {data_source.name}: {len(processing_result.chunks)} chunks, {len(processing_result.relations)} relations")
+            logger.info(
+                "Pipeline storage success={}: {} chunks, {} relations",
+                storage_success, len(processing_result.chunks), len(processing_result.relations),
+            )
             
             return processing_result
             
-        except Exception as e:
+        except ValueError as e:
             self.stats["failed_sources"] += 1
-            logger.error(f"Failed to process data source {data_source.name}: {e}")
+            logger.error("Pipeline input failed: {}", type(e).__name__)
             
             return ProcessingResult(
                 source_id=data_source.id,
@@ -170,6 +174,10 @@ class KnowledgePipeline:
                 error_message=str(e),
                 metadata={"pipeline_stats": self.stats.copy()}
             )
+        except Exception as error:
+            self.stats["failed_sources"] += 1
+            logger.error("Pipeline processing failed: {}", type(error).__name__)
+            raise
     
     async def process_batch(self, 
                           data_sources: List[DataSource],
@@ -289,22 +297,17 @@ class KnowledgePipeline:
         texts = [chunk.content for chunk in chunks]
         
         try:
+            if self.embedding_generator is None:
+                self.embedding_generator = get_default_embedding_generator()
             embeddings = await self.embedding_generator.generate_embeddings(texts)
             
             # assign embeddings to corresponding chunks
-            for chunk, embedding in zip(chunks, embeddings):
+            for chunk, embedding in zip(chunks, embeddings, strict=True):
                 chunk.embedding = embedding
                 
         except Exception as e:
-            logger.warning(f"Failed to generate embeddings: {e}")
-            # 如果批量生成失败，尝试逐个生成
-            for chunk in chunks:
-                try:
-                    embedding = await self.embedding_generator.generate_embedding(chunk.content)
-                    chunk.embedding = embedding
-                except Exception as e:
-                    logger.warning(f"Failed to generate embedding for chunk {chunk.id}: {e}")
-                    chunk.embedding = None
+            logger.error("Pipeline embedding generation failed: {}", type(e).__name__)
+            raise
     
     def get_stats(self) -> Dict[str, Any]:
         """get processing statistics"""

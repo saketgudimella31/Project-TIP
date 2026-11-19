@@ -1,17 +1,7 @@
-"""Agent orchestration services built on top of LlamaIndex workflows."""
+"""SQLite-backed agent services with explicitly injected TIP dependencies."""
 
-from .base import create_default_agent
+from .base import LocalAgent, create_default_agent
 from .session_manager import AgentSessionManager
-from .tools import AGENT_TOOLS, KNOWLEDGE_TOOLS, MEMORY_TOOLS
+from .tools import LocalAgentTools
 
-__all__ = [
-    "create_default_agent",
-    "AgentSessionManager",
-    "agent_session_manager",
-    "AGENT_TOOLS",
-    "KNOWLEDGE_TOOLS",
-    "MEMORY_TOOLS",
-]
-
-
-agent_session_manager = AgentSessionManager()
+__all__ = ["LocalAgent", "create_default_agent", "AgentSessionManager", "LocalAgentTools"]

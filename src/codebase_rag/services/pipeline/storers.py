@@ -1,7 +1,75 @@
 from typing import List, Dict, Any
+import json
+import hashlib
 from loguru import logger
 
-from .base import DataStorer, ProcessedChunk, ExtractedRelation
+from .base import DataStorer, ProcessedChunk, ExtractedRelation, ProcessingResult
+
+
+class SQLiteStorer(DataStorer):
+    """Persist a pipeline result atomically in TIP's existing knowledge database."""
+
+    def __init__(self, knowledge, scope: str):
+        self.knowledge = knowledge
+        self.scope = scope
+
+    async def store_result(self, result: ProcessingResult) -> Dict[str, Any]:
+        documents = [{
+            "ref": f"pipeline:{result.source_id}:{chunk.id}",
+            "content": chunk.content,
+            "metadata": {
+                **chunk.metadata, "title": chunk.title,
+                "chunk_type": chunk.chunk_type.value, "source_id": result.source_id,
+            },
+        } for chunk in result.chunks]
+        with self.knowledge.connect() as db:
+            self.knowledge.index(db, self.scope, documents, replace=False)
+            for chunk in result.chunks:
+                db.execute(
+                    "INSERT INTO entities VALUES (?, ?, ?, ?)",
+                    (chunk.id, self.scope, json.dumps([chunk.chunk_type.value]),
+                     json.dumps({"title": chunk.title, "source_id": chunk.source_id,
+                                 **chunk.metadata})),
+                )
+            for relation in result.relations:
+                endpoints = []
+                # Names from regex/AST transforms are references, not resolved symbols.
+                for name in (relation.from_entity, relation.to_entity):
+                    identity = "pipeline-ref:" + hashlib.sha256(
+                        json.dumps([result.source_id, name]).encode()
+                    ).hexdigest()
+                    db.execute(
+                        "INSERT OR REPLACE INTO entities VALUES (?, ?, ?, ?)",
+                        (identity, self.scope, json.dumps(["ExtractedReference"]),
+                         json.dumps({"name": name, "source_id": result.source_id,
+                                     "resolution": "unresolved"})),
+                    )
+                    endpoints.append(identity)
+                db.execute(
+                    "INSERT INTO relationships VALUES (?, ?, ?, ?, ?, ?)",
+                    (relation.id, self.scope, *endpoints,
+                     relation.relation_type, json.dumps({
+                         **relation.properties, "source_id": result.source_id,
+                         "resolution": "unresolved",
+                     })),
+                )
+        return {
+            "chunks": {"success": True, "stored_count": len(result.chunks)},
+            "relations": {"success": True, "stored_count": len(result.relations)},
+        }
+
+    async def store_chunks(self, chunks: List[ProcessedChunk]) -> Dict[str, Any]:
+        result = await self.store_result(ProcessingResult(
+            source_id=chunks[0].source_id if chunks else "", success=True, chunks=chunks,
+        ))
+        return result["chunks"]
+
+    async def store_relations(self, relations: List[ExtractedRelation]) -> Dict[str, Any]:
+        result = await self.store_result(ProcessingResult(
+            source_id=relations[0].source_id if relations else "", success=True,
+            relations=relations,
+        ))
+        return result["relations"]
 
 class Neo4jRelationStorer(DataStorer):
     """Neo4j graph database storer"""

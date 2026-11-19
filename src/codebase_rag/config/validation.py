@@ -5,11 +5,29 @@ This module provides functions to validate connections to various services
 like Neo4j, Ollama, OpenAI, Gemini, and OpenRouter.
 """
 
-from codebase_rag.config.settings import settings
+def validate_local_backends(store, graph) -> dict:
+    """Probe only the embedded stores; never spend tokens checking a model."""
+    return {
+        "sqlite_connected": store.verify_connectivity(),
+        "graph_connected": graph.verify_connectivity(),
+    }
+
+
+def get_local_model_info(config) -> dict:
+    return {
+        "llm_provider": "tip_gateway",
+        "llm_model": config.gateway_model,
+        "embedding_provider": config.embedding_provider,
+        "embedding_model": (
+            config.embedding_model if config.embedding_provider == "sentence_transformers" else None
+        ),
+    }
 
 
 def validate_neo4j_connection() -> bool:
     """Validate Neo4j connection parameters"""
+    from codebase_rag.config.settings import settings
+
     try:
         from neo4j import GraphDatabase
         driver = GraphDatabase.driver(
@@ -27,6 +45,8 @@ def validate_neo4j_connection() -> bool:
 
 def validate_ollama_connection() -> bool:
     """Validate Ollama service connection"""
+    from codebase_rag.config.settings import settings
+
     try:
         import httpx
         response = httpx.get(f"{settings.ollama_base_url}/api/tags")
@@ -38,6 +58,8 @@ def validate_ollama_connection() -> bool:
 
 def validate_openai_connection() -> bool:
     """Validate OpenAI API connection"""
+    from codebase_rag.config.settings import settings
+
     if not settings.openai_api_key:
         print("OpenAI API key not provided")
         return False
@@ -61,6 +83,8 @@ def validate_openai_connection() -> bool:
 
 def validate_gemini_connection() -> bool:
     """Validate Google Gemini API connection"""
+    from codebase_rag.config.settings import settings
+
     if not settings.google_api_key:
         print("Google API key not provided")
         return False
@@ -78,6 +102,8 @@ def validate_gemini_connection() -> bool:
 
 def validate_openrouter_connection() -> bool:
     """Validate OpenRouter API connection"""
+    from codebase_rag.config.settings import settings
+
     if not settings.openrouter_api_key:
         print("OpenRouter API key not provided")
         return False
@@ -99,6 +125,8 @@ def validate_openrouter_connection() -> bool:
 
 def get_current_model_info() -> dict:
     """Get information about currently configured models"""
+    from codebase_rag.config.settings import settings
+
     return {
         "llm_provider": settings.llm_provider,
         "llm_model": {

@@ -1,37 +1,19 @@
-"""
-Exception handler module
-"""
+"""Sanitized local persistence failures, preserving FastAPI validation responses."""
 
-from fastapi import FastAPI, HTTPException
+import logging
+import sqlite3
+
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from loguru import logger
 
-from codebase_rag.config import settings
+logger = logging.getLogger(__name__)
 
 
 def setup_exception_handlers(app: FastAPI) -> None:
-    """set exception handler"""
-    
-    @app.exception_handler(Exception)
-    async def global_exception_handler(request, exc):
-        """global exception handler"""
-        logger.error(f"Global exception: {exc}")
+    @app.exception_handler(sqlite3.Error)
+    async def sqlite_error(request: Request, error: sqlite3.Error):
+        logger.error("Local database operation failed: %s", type(error).__name__)
         return JSONResponse(
-            status_code=500,
-            content={
-                "error": "Internal server error",
-                "message": str(exc) if settings.debug else "An unexpected error occurred"
-            }
+            {"detail": "Local SQLite storage is unavailable; check backend logs"},
+            status_code=503,
         )
-    
-    @app.exception_handler(HTTPException)
-    async def http_exception_handler(request, exc):
-        """HTTP exception handler"""
-        logger.warning(f"HTTP exception: {exc.status_code} - {exc.detail}")
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={
-                "error": "HTTP error",
-                "message": exc.detail
-            }
-        ) 

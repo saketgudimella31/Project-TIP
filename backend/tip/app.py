@@ -10,25 +10,27 @@ import sqlite3
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
+from starlette.concurrency import run_in_threadpool
+
+from .qtest import QTestError, upload_requirements
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.datastructures import UploadFile
-from starlette.concurrency import run_in_threadpool
 
 from .config import Settings
 from .documents import mermaid_renderer_configured, mermaid_renderer_issue
 from .extraction import Extractor, safe_path, source_directory
 from .gateway import Gateway, prompt_file_issue
 from .models import AnalysisOptions
-from .qtest import QTestError, upload_requirements
 from .service import TaskManager, Upload, repo_identifier
 from .storage import Store
 from .rag_routes import create_rag_router
 from codebase_rag.services.graph.code_graph import CodeGraph, LIMITATIONS
 from codebase_rag.services.knowledge.local_store import Embeddings, LocalKnowledge
+from codebase_rag.api.sse_routes import create_tip_sse_router
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +77,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         max_knowledge_characters=config.max_knowledge_index_characters,
     )
     manager = TaskManager(config, store, Gateway(config))
+    
+ 
+    
+    
 
     @asynccontextmanager
     async def lifespan(app):
@@ -91,6 +97,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.graph = graph
     app.state.knowledge = knowledge
     app.include_router(create_rag_router(store, knowledge, manager.gateway, config))
+    app.include_router(create_tip_sse_router(store))
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
@@ -173,6 +180,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "analysis_batch_files": config.analysis_batch_files,
             "analysis_batch_characters": config.analysis_batch_characters,
             "analysis_batch_concurrency": config.analysis_batch_concurrency,
+            "analysis_cache_enabled": config.analysis_cache_enabled,
+            "model_input_token_budget": config.model_input_token_budget,
+            "model_output_token_reserve": config.model_output_token_reserve,
+            "model_context_token_limit": config.model_context_token_limit,
             "max_graph_index_files": config.max_graph_index_files,
             "max_graph_index_characters": config.max_graph_index_characters,
             "max_knowledge_index_files": config.max_knowledge_index_files,
@@ -183,6 +194,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/v1/metrics", response_class=Response)
     def metrics():
         return Response(store.metrics(), media_type="text/plain")
+    
+    
+    
 
     def submit(metadata, operation, cleanup=None):
         try:
@@ -382,41 +396,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     f'attachment; filename="TIP-qTest-Requirements-{filename}.xlsx"',
             },
         )
-
-    @app.post("/api/v1/tasks/{task_id}/qtest-upload")
-    async def upload_qtest(task_id: str, request: Request):
-        task = require_task(task_id)
-        payload = store.canonical_json(task_id)
-        if task["status"] != "success" or payload is None:
-            raise HTTPException(409, "Canonical requirements are not ready")
-        try:
-            body = await request.json()
-        except (ValueError, UnicodeDecodeError):
-            raise HTTPException(400, "Invalid upload request") from None
-        if not isinstance(body, dict):
-            raise HTTPException(400, "Invalid upload request")
-        project_id = body.get("project_id")
-        module_id = body.get("module_id")
-        token = body.get("token")
-        if (
-            type(project_id) is not int or project_id <= 0
-            or (module_id is not None and (type(module_id) is not int or module_id <= 0))
-            or not isinstance(token, str) or not token.strip() or len(token) > 4096
-            or body.get("confirmed") is not True
-        ):
-            raise HTTPException(400, "Provide a project ID, token, and explicit confirmation")
-        token = token.strip()
-        if token.lower().startswith("bearer "):
-            token = token[7:].strip()
-        if not re.fullmatch(r"[!-~]+", token):
-            raise HTTPException(400, "Invalid qTest token")
-        try:
-            return await run_in_threadpool(
-                upload_requirements, store, config.qtest_base_url, task_id,
-                project_id, token, json.loads(payload)["requirements"], module_id,
-            )
-        except QTestError as error:
-            raise HTTPException(400, str(error)) from None
 
     @app.get("/api/v1/tasks/{task_id}/artifacts.zip")
     def download_artifacts(task_id: str):
@@ -630,23 +609,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except (ValueError, RuntimeError, ImportError, sqlite3.Error) as error:
             logger.exception("RAG context retrieval failed")
             raise HTTPException(503, "Source context retrieval failed; check backend configuration and logs") from error
-        items = []
-        used = 0
-        for artifact in artifacts:
-            remaining = budget - used
-            if remaining <= 0:
-                break
-            summary = artifact.content[:remaining]
-            used += len(summary)
-            items.append({
-                "kind": "CODE", "title": artifact.sourceName, "summary": summary,
-                "ref": artifact.filePath,
-                "extra": {"path": artifact.filePath, "budget_unit": "characters"},
-            })
-        return {
-            "items": items, "budget_used": used, "budget_limit": budget,
-            "stage": stage, "repo_id": repoId, "category_counts": {"CODE": len(items)},
-        }
+        from codebase_rag.services.code.pack_builder import pack_builder
+        return pack_builder.build_character_pack(
+            [{"title": artifact.sourceName, "content": artifact.content, "path": artifact.filePath}
+             for artifact in artifacts],
+            budget, stage, repoId,
+        )
 
     @app.get("/api/v1/graph/impact")
     def impact(repoId: str, file: str,
@@ -671,5 +639,58 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return response.json()
         except (httpx.HTTPError, json.JSONDecodeError) as error:
             raise HTTPException(502, "Graph service returned an invalid response or is unavailable") from error
+        
+    @app.post("/api/v1/tasks/{task_id}/qtest-upload")
+    async def upload_qtest(task_id: str, request: Request):
+        task = require_task(task_id)
+        payload = store.canonical_json(task_id)
+        if task["status"] != "success" or payload is None:
+            raise HTTPException(409, "Canonical requirements are not ready")
+
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(400, "Invalid upload request") from None
+
+        if not isinstance(body, dict):
+            raise HTTPException(400, "Invalid upload request")
+
+        project_id = body.get("project_id")
+        module_id = body.get("module_id")
+        token = body.get("token")
+        if (
+            type(project_id) is not int or project_id <= 0
+            or (
+                module_id is not None
+                and (type(module_id) is not int or module_id <= 0)
+            )
+            or not isinstance(token, str)
+            or not token.strip()
+            or len(token) > 4096
+            or body.get("confirmed") is not True
+        ):
+            raise HTTPException(
+                400, "Provide a project ID, token, and explicit confirmation"
+            )
+
+        token = token.strip()
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
+        if not re.fullmatch(r"[!-~]+", token):
+            raise HTTPException(400, "Invalid qTest token")
+
+        try:
+            return await run_in_threadpool(
+                upload_requirements,
+                store,
+                config.qtest_base_url,
+                task_id,
+                project_id,
+                token,
+                json.loads(payload)["requirements"],
+                module_id,
+            )
+        except QTestError as error:
+            raise HTTPException(400, str(error)) from None
 
     return app

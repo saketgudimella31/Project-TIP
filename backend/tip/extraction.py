@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Iterator
 from urllib.parse import urlsplit
-
+from .text_utils import strip_html
 import httpx
 import openpyxl
 import xlrd
@@ -19,7 +19,6 @@ from docx import Document
 
 from .config import Settings
 from .models import Artifact, SourceType, StoryEvidence
-from .text_utils import strip_html
 
 TEXT_EXTENSIONS = {
     ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".java", ".kt",
@@ -52,7 +51,9 @@ def safe_path(name: str) -> str:
 
 def excluded(name: str, *, allow_test_dirs: bool = False) -> bool:
     path = PurePosixPath(name)
-    excluded_dirs = EXCLUDED_DIRS - ({"test", "tests", "testing"} if allow_test_dirs else set())
+    excluded_dirs = EXCLUDED_DIRS - (
+        {"test", "tests", "testing"} if allow_test_dirs else set()
+    )
     return (
         bool(set(path.parts) & excluded_dirs)
         or path.name in EXCLUDED_NAMES
@@ -528,7 +529,7 @@ def source_directory(settings: Settings, *, repo_url=None, local_path=None,
     sparse_path = safe_path(selected_path) if selected_path else None
     if sparse_path == ".":
         sparse_path = None
-    if sparse_path and excluded(sparse_path, allow_test_dirs=True):
+    if sparse_path and excluded(sparse_path):
         raise ValueError("Selected path is excluded from source analysis")
     url = urlsplit(repo_url or "")
     allowed_hosts = {host.strip().lower() for host in settings.repository_hosts.split(",")}

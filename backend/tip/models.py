@@ -329,6 +329,7 @@ class StoryEvidence(StrictModel):
 class AnalysisOptions(StrictModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     target_application: str = Field(min_length=1, max_length=200)
+    memory_project_id: str | None = Field(default=None, min_length=1, max_length=200)
     analysis_mode: Literal["FULL", "INCREMENTAL", "UNKNOWN"] = "INCREMENTAL"
     code_source: Literal["uploads", "repository", "local", "indexed"] = "uploads"
     upload_kind: Literal["LOCAL_FILES", "LOCAL_FOLDER", "ARCHIVE"] = "LOCAL_FILES"

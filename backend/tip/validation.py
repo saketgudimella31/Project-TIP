@@ -295,7 +295,7 @@ def validate_result(result: AnalysisResult, artifacts: list[Artifact],
                 if getattr(evidence, field) is not None
             ]
             raise ValueError(
-                f"Model citation metadata did not match a supplied artifact: {evidence.sourceName}. "
+                f"Model cited unknown evidence metadata for source: {evidence.sourceName}. "
                 f"The combination of {', '.join(fields)} must match one entry in "
                 "Evidence_Source_Manifest; worksheet and row are exact, 1-based provenance."
             )

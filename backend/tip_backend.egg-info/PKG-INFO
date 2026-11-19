@@ -17,6 +17,7 @@ Requires-Dist: mcp<2,>=1.26
 Requires-Dist: tree-sitter<0.26,>=0.25
 Requires-Dist: tree-sitter-javascript<0.26,>=0.25
 Requires-Dist: tree-sitter-typescript<0.24,>=0.23
+Requires-Dist: loguru<1,>=0.7
 Provides-Extra: graph
 Requires-Dist: kuzu<0.12,>=0.11.3; extra == "graph"
 Provides-Extra: semantic

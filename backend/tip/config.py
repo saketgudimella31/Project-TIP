@@ -31,6 +31,10 @@ class Settings(BaseSettings):
     gateway_signature_template: str = "{api_key}{request_id}{timestamp}{body}"
     gateway_timeout: float = Field(default=180, gt=0, le=600)
     max_model_characters: int = Field(default=300_000, gt=0)
+    model_input_token_budget: int = Field(default=64_000, gt=0)
+    model_output_token_reserve: int = Field(default=12_000, gt=0)
+    model_context_token_limit: int | None = Field(default=None, gt=0)
+    analysis_cache_enabled: bool = True
     max_upload_bytes: int = Field(default=5_000_000_000, gt=0)
     max_extracted_bytes: int = Field(default=10_000_000_000, gt=0)
     max_supporting_file_bytes: int = Field(default=50_000_000, gt=0)
@@ -58,11 +62,11 @@ class Settings(BaseSettings):
     )
     local_source_root: Path | None = None
     jira_base_url: str = ""
+    qtest_base_url: str = ""
     jira_email: str = ""
     jira_token: SecretStr = SecretStr("")
     jira_api_version: str = "3"
     jira_acceptance_field: str = ""
-    qtest_base_url: str = ""
     # Optional existing RAG service. Its summaries select local source files;
     # they are never substituted for implementation evidence.
     rag_base_url: str = ""
