@@ -8,6 +8,7 @@ import { createSVGWindow } from "svgdom";
 const require = createRequire(path.join(process.cwd(), "package.json"));
 const { JSDOM } = require("jsdom");
 const sharp = require("sharp");
+const { Resvg } = require("@resvg/resvg-js");
 
 let source = "";
 
@@ -101,12 +102,10 @@ try {
 
   const { svg } = await mermaid.render("tip-generated-diagram", source);
 
-    const png = await sharp(Buffer.from(svg))
-    .resize({ width: 1600 })
-    .flatten({ background: "#ffffff" })
-    .removeAlpha()
-    .png()
-    .toBuffer();
+  const png = new Resvg(svg, {
+    fitTo: { mode: "width", value: 1600 },
+    background: "#ffffff",
+  }).render().asPng();
 
   const stats = await sharp(png).stats();
   const isSolidColor = stats.channels.every(

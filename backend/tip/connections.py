@@ -1,0 +1,357 @@
+"""Verified credentials retained only in this local backend process."""
+
+import threading
+from typing import Literal
+
+import httpx
+from fastapi import APIRouter, HTTPException, Query, Response
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+
+from .config import Settings
+from .gateway import Gateway, GatewayError
+from .models import GenerationOptions
+from .qtest import QTestError, check_import_access, resolve_qtest_module
+from .qtest_logging import qtest_request
+
+
+class GatewayConnection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model: str | None = Field(default=None, min_length=1, max_length=200)
+    consumer_key: SecretStr = Field(min_length=1, max_length=4096)
+    hmac_secret: SecretStr = Field(min_length=1, max_length=4096)
+
+
+class GatewayModelCheck(GenerationOptions):
+    model: str = Field(min_length=1, max_length=200)
+    confirmed: bool = Field(default=False, strict=True)
+
+
+def verify_gateway(config: Settings, *, max_output_tokens: int | None = None) -> None:
+    gateway = Gateway(config)
+    try:
+        kwargs = {"max_output_tokens": max_output_tokens} if max_output_tokens is not None else {}
+        result = gateway.complete_json(
+            'Connection check only. Return {"connected": true} as JSON.',
+            {"connection_check": True},
+            **kwargs,
+        )
+        if result.get("connected") is not True:
+            raise HTTPException(502, "Gateway returned an invalid connection-check response")
+    except GatewayError as error:
+        code = error.status_code
+        raise HTTPException(
+            502,
+            error.public_message or (
+                f"AI Gateway connection check failed{f' (HTTP {code})' if code else ''}. "
+                "Verify model access and the gateway's request contract. No settings were changed."
+            ),
+        ) from None
+    except httpx.TimeoutException:
+        raise HTTPException(504, "AI Gateway check timed out. No settings were changed or retried.") from None
+    except httpx.RequestError:
+        raise HTTPException(502, "Could not reach the configured AI Gateway. Check network/proxy/VPN connectivity.") from None
+    except ValueError:
+        raise HTTPException(400, "Gateway signing or model configuration is invalid") from None
+    finally:
+        gateway.close()
+
+
+class QTestConnection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: int = Field(strict=True, gt=0)
+    module_id: int | None = Field(default=None, strict=True, gt=0)
+    token: SecretStr = Field(min_length=1, max_length=4096)
+
+    @field_validator("token")
+    @classmethod
+    def bearer_token(cls, value: SecretStr):
+        token = value.get_secret_value().strip()
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
+        if not token or any(ord(char) < 33 or ord(char) > 126 for char in token):
+            raise ValueError("Provide a valid qTest API token")
+        return SecretStr(token)
+
+
+class QTestModuleLookup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: int = Field(strict=True, gt=0, le=9007199254740991)
+    reference: str = Field(min_length=1, max_length=2048)
+    reference_type: Literal["requirement", "module", "url"] = "url"
+
+
+class JiraConnection(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    email: str = Field(default="", max_length=320)
+    token: SecretStr = Field(min_length=1, max_length=4096)
+
+    @field_validator("token")
+    @classmethod
+    def api_token(cls, value: SecretStr):
+        token = value.get_secret_value().strip()
+        if not token or any(ord(char) < 33 or ord(char) > 126 for char in token):
+            raise ValueError("Provide a valid Jira API token")
+        return SecretStr(token)
+
+
+class ConnectionSessions:
+    def __init__(self, settings: Settings, audit=None):
+        self.settings = settings
+        self.audit = audit
+        self.lock = threading.RLock()
+        self.gateway: Settings | None = None
+        self.qtest: QTestConnection | None = None
+        self.jira: JiraConnection | None = None
+        self.revisions = {"gateway": 0, "qtest": 0, "jira": 0}
+
+    def begin(self, service: str) -> int:
+        with self.lock:
+            self.revisions[service] += 1
+            return self.revisions[service]
+
+    def verified(self, service: str, value, revision: int):
+        with self.lock:
+            if self.revisions[service] != revision:
+                raise HTTPException(409, "Connection check was superseded or disconnected; credentials were not retained")
+            setattr(self, service, value)
+
+    def clear(self):
+        with self.lock:
+            self.gateway = None
+            self.qtest = None
+            self.jira = None
+            for service in self.revisions:
+                self.revisions[service] += 1
+
+    def gateway_settings(self) -> Settings:
+        with self.lock:
+            config = self.gateway or self.settings
+            if self.jira is not None:
+                config = config.model_copy(update={
+                    "jira_email": self.jira.email, "jira_token": self.jira.token,
+                })
+            return config
+
+    def analysis_settings(self, *, uses_jira: bool) -> Settings:
+        with self.lock:
+            if self.settings.require_connection_sessions:
+                if self.gateway is None:
+                    raise ValueError("Verify and connect AI Gateway on the dashboard before analysis")
+                if uses_jira and self.jira is None:
+                    raise ValueError("Verify and connect Jira on the dashboard before importing stories")
+            return self.gateway_settings()
+
+    def qtest_token(self, project_id: int) -> str:
+        return self.qtest_destination(project_id)[0]
+
+    def qtest_destination(self, project_id: int) -> tuple[str, int | None]:
+        with self.lock:
+            if self.qtest is None or self.qtest.project_id != project_id:
+                raise ValueError("Connect qTest for this project on the dashboard first")
+            return self.qtest.token.get_secret_value(), self.qtest.module_id
+
+    def status(self):
+        with self.lock:
+            return {
+                "gateway_connected": self.gateway is not None,
+                "gateway_configured": bool(self.settings.gateway_url),
+                "qtest_connected": self.qtest is not None,
+                "qtest_configured": bool(self.settings.qtest_base_url),
+                "qtest_project_id": self.qtest.project_id if self.qtest else None,
+                "qtest_module_id": self.qtest.module_id if self.qtest else None,
+                "jira_configured": bool(self.settings.jira_base_url),
+                "jira_connected": self.jira is not None,
+                "jira_auth_method": self.settings.jira_auth_method,
+                "require_connection_sessions": self.settings.require_connection_sessions,
+            }
+
+
+def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) -> APIRouter:
+    router = APIRouter(prefix="/api/v1/connections", tags=["connections"])
+
+    @router.get("")
+    def status():
+        return sessions.status()
+
+    @router.get("/qtest/access")
+    def qtest_access(response: Response, project_id: int = Query(gt=0)):
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            token = sessions.qtest_token(project_id)
+            return check_import_access(sessions.settings.qtest_base_url, project_id, token, audit=sessions.audit)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+
+    @router.post("/qtest/resolve-module")
+    def resolve_module(body: QTestModuleLookup, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        with sessions.lock:
+            candidate = sessions.qtest
+            if candidate is None or candidate.project_id != body.project_id:
+                raise HTTPException(400, "Connect qTest for this project before resolving a module")
+            revision = sessions.begin("qtest")
+        try:
+            resolved = resolve_qtest_module(
+                sessions.settings.qtest_base_url, body.project_id, candidate.token.get_secret_value(),
+                body.reference, body.reference_type, audit=sessions.audit,
+            )
+        except QTestError as error:
+            raise HTTPException(400, str(error)) from None
+        except ValueError:
+            raise HTTPException(400, "Invalid qTest reference. The destination was not changed.") from None
+        with sessions.lock:
+            sessions.verified("qtest", candidate.model_copy(update={"module_id": resolved["module_id"]}), revision)
+            return {**resolved, "connection": sessions.status()}
+
+    @router.post("/gateway/check")
+    def check_gateway_model(body: GatewayModelCheck):
+        if not body.confirmed:
+            raise HTTPException(400, "Confirm the model check; it sends a billable synthetic request")
+        with sessions.lock:
+            if sessions.gateway is None:
+                raise HTTPException(401, "Verify and connect AI Gateway on the dashboard first")
+            connected = sessions.gateway
+            revision = sessions.revisions["gateway"]
+        try:
+            selected = connected.for_analysis(**body.model_settings())
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+        verify_gateway(selected, max_output_tokens=selected.model_output_token_reserve)
+        with sessions.lock:
+            if revision != sessions.revisions["gateway"] or sessions.gateway is not connected:
+                raise HTTPException(409, "Gateway connection changed during the check; verify again")
+        return {
+            "model": body.model,
+            "request_model": selected.gateway_model,
+            "parameters": {
+                **selected.generation_parameters(),
+                "max_tokens": selected.model_output_token_reserve,
+            },
+            "request_timeout_seconds": selected.gateway_timeout,
+            "message": (
+                "Synthetic JSON check passed for these settings. This does not guarantee "
+                "full analysis success or prove that the provider applied every setting."
+            ),
+        }
+
+    @router.post("/gateway")
+    def connect_gateway(body: GatewayConnection):
+        revision = sessions.begin("gateway")
+        config = sessions.settings
+        if not config.gateway_url:
+            raise HTTPException(400, "Configure TIP_GATEWAY_URL on the backend first")
+        if not config.model_profiles():
+            raise HTTPException(400, "Configure administrator model profiles and token budgets before connecting")
+        try:
+            candidate = config.model_copy(update={
+                "gateway_api_key": body.consumer_key,
+                "gateway_app_consumer_key": body.consumer_key,
+                "gateway_hmac_secret": body.hmac_secret,
+            }).for_analysis(body.model, None)
+        except ValueError:
+            raise HTTPException(400, "Gateway model configuration is invalid") from None
+        verify_gateway(candidate)
+        sessions.verified("gateway", candidate, revision)
+        return sessions.status()
+
+    @router.post("/qtest")
+    def connect_qtest(body: QTestConnection):
+        revision = sessions.begin("qtest")
+        if not sessions.settings.qtest_base_url:
+            raise HTTPException(400, "Configure TIP_QTEST_BASE_URL on the backend first")
+        project_url = f"{sessions.settings.qtest_base_url}/api/v3/projects/{body.project_id}"
+        headers = {
+            "Authorization": f"Bearer {body.token.get_secret_value()}",
+            "Accept": "application/json",
+        }
+        try:
+            with httpx.Client(timeout=30, follow_redirects=False) as client:
+                response = qtest_request(client, "GET", project_url, headers=headers,
+                                         audit=sessions.audit, operation="connect", project_id=body.project_id)
+        except httpx.RequestError:
+            raise HTTPException(502, "Could not reach the configured qTest server") from None
+        if response.status_code != 200:
+            if response.status_code == 401:
+                explanation = (
+                    "qTest rejected the credentials or project access. "
+                    "Verify the API token, project ID, and privileges. "
+                )
+            elif response.status_code == 403:
+                explanation = (
+                    "Access to the selected project was forbidden. Check the token account's "
+                    "project access and any proxy restrictions. "
+                )
+            elif response.status_code == 404:
+                explanation = "The selected project was not found. Check the project ID and qTest instance base URL. "
+            else:
+                explanation = (
+                    "The project check failed. Verify the qTest API base URL "
+                    "and service availability with your administrator. "
+                )
+            raise HTTPException(
+                502, f"qTest connection check returned HTTP {response.status_code}. "
+                f"{explanation}No requirements were uploaded.",
+            )
+        try:
+            project = response.json()
+        except ValueError:
+            raise HTTPException(502, "qTest returned an invalid project response") from None
+        if not isinstance(project, dict) or type(project.get("id")) is not int or project["id"] != body.project_id:
+            raise HTTPException(502, "qTest did not confirm the selected project")
+        sessions.verified("qtest", body, revision)
+        return sessions.status()
+
+    @router.post("/jira")
+    def connect_jira(body: JiraConnection):
+        revision = sessions.begin("jira")
+        config = sessions.settings
+        if not config.jira_base_url:
+            raise HTTPException(400, "Configure TIP_JIRA_BASE_URL on the backend first")
+        if config.jira_api_version not in {"2", "3"}:
+            raise HTTPException(400, "TIP_JIRA_API_VERSION must be 2 or 3")
+        if config.jira_auth_method == "basic" and not body.email:
+            raise HTTPException(400, "The configured Jira authentication method requires an email")
+        if config.jira_auth_method == "bearer" and body.email:
+            raise HTTPException(400, "The configured Jira authentication method uses a Bearer token without email")
+        auth = (body.email, body.token.get_secret_value()) if body.email else None
+        headers = {"Accept": "application/json"}
+        if auth is None:
+            headers["Authorization"] = f"Bearer {body.token.get_secret_value()}"
+        try:
+            with httpx.Client(timeout=30, follow_redirects=False, auth=auth, headers=headers) as client:
+                response = client.get(
+                    f"{config.jira_base_url}/rest/api/{config.jira_api_version}/myself",
+                )
+        except httpx.RequestError:
+            raise HTTPException(502, "Could not reach the configured Jira server") from None
+        if response.status_code != 200:
+            raise HTTPException(
+                502, f"Jira connection check returned HTTP {response.status_code}. "
+                "Verify the token and authentication method (email/API token or personal access token).",
+            )
+        try:
+            identity = response.json()
+        except ValueError:
+            raise HTTPException(502, "Jira returned an invalid identity response") from None
+        if not isinstance(identity, dict) or not (identity.get("accountId") or identity.get("name")):
+            raise HTTPException(502, "Jira did not return an authenticated user")
+        sessions.verified("jira", body, revision)
+        return sessions.status()
+
+    @router.delete("/{service}")
+    def disconnect(service: str):
+        with sessions.lock:
+            if service == "gateway":
+                sessions.gateway = None
+            elif service == "qtest":
+                sessions.qtest = None
+            elif service == "jira":
+                sessions.jira = None
+            else:
+                raise HTTPException(404, "Unknown connection")
+            sessions.revisions[service] += 1
+        if service == "qtest" and on_qtest_disconnect is not None:
+            on_qtest_disconnect()
+        return sessions.status()
+
+    return router

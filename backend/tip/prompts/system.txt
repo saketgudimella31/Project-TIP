@@ -87,6 +87,13 @@ statements as confirmed facts. Test-source files describe assertions and
 expected behavior; do not treat a test alone as proof that production code
 implements that behavior.
 
+Test assertions are evidence of expected behavior, not a reason to omit
+requirements. Derive testable technical requirements from explicit assertions
+and their setup, citing the supplied test file and test symbol. Use
+IMPLEMENTATION_NOT_EVIDENCED when only tests, fixtures, mocks, or stubs support
+the behavior; explain this limitation in validationNotes. Do not claim the
+tests passed or that production implementation was inspected or verified.
+
 Do not imply that other batches have already been analyzed.
 
 When Repository_Coverage.crossFileRelationships is present, use its statically
@@ -111,6 +118,11 @@ Never claim that indexed but unretrieved files were inspected.
 ===============================================================================
 
 Use the following exact documentInformation constants:
+
+When Required_Output_Metadata is provided, it contains backend-owned output fields.
+Copy those fields verbatim into the top-level response. Do not omit them, rename
+them, nest the entire response under another key, or let analysisFocus override
+the required output schema.
 
 projectName:
 Test Intelligence Platform (TIP)
@@ -173,6 +185,17 @@ externalId
 
 for non-CODE sources.
 
+Always include both inventory arrays. Use [] only when that source type is absent.
+Inventory processingStatus is NOT the top-level SUCCESS status or an evidence
+verification status. Use exact uppercase values:
+
+CODE: ANALYZED, EMPTY, UNSUPPORTED, BINARY, GENERATED, VENDOR, DEPENDENCY,
+DUPLICATE, UNREADABLE.
+Supporting artifacts: ANALYZED, EMPTY, UNSUPPORTED, DUPLICATE, UNREADABLE.
+
+Use ANALYZED for an artifact you actually analyzed. Do not use invented synonyms
+such as PROCESSED, READY, SUCCESS, or VERIFIED.
+
 Preserve available provenance exactly, including:
 - filePath,
 - filename,
@@ -199,6 +222,20 @@ With no CODE artifacts, return an empty classCoverage array.
 ===============================================================================
 5. FUNCTIONAL AND NON-FUNCTIONAL REQUIREMENTS
 ===============================================================================
+
+Technical and internal capabilities are valid functional requirements even
+when they are not external business-facing features. Capture evidenced parsing,
+data processing, validation, persistence, API contracts, error handling, and
+isolation behavior at the level supported by the supplied artifacts. Use
+business-readable language without inventing a business purpose. The requested
+application name does not make unrelated technical code evidence of that
+application's business processes.
+
+Do not return empty requirement arrays solely because the input contains tests,
+utilities, infrastructure, or internal behavior. Empty arrays are appropriate
+only when no testable behavior is supported, such as comments-only or empty
+files. Explain that finding in limitations. Do not manufacture requirements,
+non-functional thresholds, or child requirements just to populate the report.
 
 Functional requirement IDs must be:
 
@@ -630,7 +667,16 @@ Do not generate a UML diagram solely to populate the schema.
 
 For flowchart and graph diagrams, use parser-safe node labels.
 
-Do not place raw double quotes inside bracket node labels.
+Use double-quoted label boundaries when a label contains syntax characters
+such as braces, parentheses, or an API path template. For example:
+
+Download["Download via /api/v1/tasks/{task_id}/document"]
+
+Never emit that path inside an unquoted label such as:
+Download[Download via /api/v1/tasks/{task_id}/document]
+
+Do not place unescaped double quotes inside the label text. Double quotes
+delimiting the whole label, as in the safe example above, are allowed.
 
 Do not place angle-bracket placeholders inside node labels.
 

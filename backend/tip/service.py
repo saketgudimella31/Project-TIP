@@ -309,7 +309,21 @@ class TaskManager:
             raise ValueError("No matching indexed source content; ingest the repository or change the focus")
         return artifacts
 
-    def analyze(self, task_id: str, options: AnalysisOptions, uploads: list[Upload]):
+    def analyze(self, task_id: str, options: AnalysisOptions, uploads: list[Upload],
+                settings: Settings | None = None):
+        selected = (settings or self.settings).for_analysis(**options.model_settings())
+        if settings is None and not self.settings.require_connection_sessions and all(
+            value is None for value in options.model_settings().values()
+        ):
+            return self._analyze(task_id, options, uploads, self.gateway, selected)
+        gateway = Gateway(selected)
+        try:
+            return self._analyze(task_id, options, uploads, gateway, selected)
+        finally:
+            gateway.close()
+
+    def _analyze(self, task_id: str, options: AnalysisOptions, uploads: list[Upload],
+                 gateway: Gateway, settings: Settings):
         extractor = Extractor(self.settings)
         self.progress(task_id, 10, "Extracting and normalizing source artifacts")
         code_uploads = [u for u in uploads if u.kind == "CODE"]
@@ -323,7 +337,7 @@ class TaskManager:
                 continue
             self.check(task_id)
             supporting_artifacts.extend(upload.artifacts(extractor))
-        supporting_artifacts.extend(jira_stories(options.jira_issue_keys, self.settings, extractor))
+        supporting_artifacts.extend(jira_stories(options.jira_issue_keys, settings, extractor))
         source = {
             "repository": options.repo_url, "local": options.local_path,
             "indexed": options.indexed_repo_id, "uploads": None,
@@ -565,7 +579,7 @@ class TaskManager:
                 try:
                     body = model_body(
                         options.target_application, batch_context, batch,
-                        self.settings, batch_coverage,
+                        settings, batch_coverage,
                     )
                     cache_key = hashlib.sha256(
                         b"tip-analysis-cache-v2\0"
@@ -587,7 +601,7 @@ class TaskManager:
                         with request_lock:
                             request_count_holder[0] += 1
                             batch_coverage["batchRequestNumber"] = request_count_holder[0]
-                        result = self.gateway.analyze(
+                        result = gateway.analyze(
                             options.target_application, batch_context, batch,
                             coverage=batch_coverage,
                         )

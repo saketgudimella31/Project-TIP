@@ -15,7 +15,75 @@ export interface AnalysisOptions {
   selected_path?: string
   indexed_repo_id?: string
   focus?: string
+  model?: string
+  temperature?: number
+  max_output_tokens?: number
+  request_timeout_seconds?: number
+  top_p?: number
+  reasoning_effort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
+  verbosity?: 'low' | 'medium' | 'high'
+  allow_unverified_parameters?: boolean
   jira_issue_keys: string[]
+}
+
+export interface ModelProfile {
+  id: string
+  request_model?: string | null
+  input_token_budget: number
+  output_token_reserve: number
+  context_token_limit: number
+  supports_temperature: boolean
+  temperature_min: number
+  temperature_max: number
+  supports_top_p?: boolean
+  top_p_min?: number
+  top_p_max?: number
+  reasoning_effort_options?: NonNullable<AnalysisOptions['reasoning_effort']>[]
+  verbosity_options?: NonNullable<AnalysisOptions['verbosity']>[]
+  defaults?: {
+    max_output_tokens: number
+    request_timeout_seconds: number
+  } & Pick<AnalysisOptions, 'temperature' | 'top_p' | 'reasoning_effort' | 'verbosity'>
+}
+
+export interface ConnectionStatus {
+  gateway_connected: boolean
+  gateway_configured: boolean
+  qtest_connected: boolean
+  qtest_configured: boolean
+  qtest_project_id: number | null
+  qtest_module_id?: number | null
+  jira_connected: boolean
+  jira_configured: boolean
+  jira_auth_method: 'auto' | 'basic' | 'bearer'
+  require_connection_sessions: boolean
+}
+
+export interface QTestModuleResult {
+  project_id: number
+  module_id: number | null
+  module_name: string
+  source_id: number
+  source_type: 'requirement' | 'module'
+  connection: ConnectionStatus
+}
+
+export interface QTestAccessResult {
+  project_id: number
+  project_accessible: boolean
+  fields_readable: boolean
+  checks: { name: string; path: string; http_status: number | null; response_format: string | null }[]
+  message: string
+}
+
+export interface QTestUploadResult {
+  success: boolean
+  message: string
+  total_requirements?: number
+  remaining_requirements?: number
+  warnings?: string[]
+  created: { requirement_id: string; qtest_id: string }[]
+  already_uploaded: { requirement_id: string; qtest_id: string }[]
 }
 
 export interface Evidence {
@@ -157,6 +225,44 @@ export function errorMessage(error: unknown): string {
 }
 
 export const requirementsApi = {
+  connections: async () => (await requirementsClient.get<ConnectionStatus>('/connections')).data,
+  connectGateway: async (consumer_key: string, hmac_secret: string, model?: string) => (
+    await requirementsClient.post<ConnectionStatus>('/connections/gateway',
+      { consumer_key, hmac_secret, ...(model ? { model } : {}) }, { timeout: 0 })
+  ).data,
+  connectQtest: async (project_id: number, token: string, module_id?: number | null) => (
+    await requirementsClient.post<ConnectionStatus>('/connections/qtest',
+      { project_id, token, ...(module_id !== undefined ? { module_id } : {}) }, { timeout: 60_000 })
+  ).data,
+  resolveQtestModule: async (project_id: number, reference: string) => (
+    await requirementsClient.post<QTestModuleResult>('/connections/qtest/resolve-module',
+      { project_id, reference }, { timeout: 90_000 })
+  ).data,
+  checkQtestAccess: async (project_id: number) => (
+    await requirementsClient.get<QTestAccessResult>('/connections/qtest/access',
+      { params: { project_id }, timeout: 90_000 })
+  ).data,
+  connectJira: async (email: string, token: string) => (
+    await requirementsClient.post<ConnectionStatus>('/connections/jira', { email, token })
+  ).data,
+  disconnect: async (service: 'gateway' | 'qtest' | 'jira') => (
+    await requirementsClient.delete<ConnectionStatus>(`/connections/${service}`)
+  ).data,
+  modelProfiles: async () => (await requirementsClient.get<{ models: ModelProfile[] }>('/models')).data.models,
+  uploadQtest: async (taskId: string, project_id: number, module_id?: number | null, field_mapping?: Record<string, unknown>, preserve_unmapped = false, allow_project_defaults = false, allow_observed_fields = false) => (
+    await requirementsClient.post<QTestUploadResult>(`/tasks/${taskId}/qtest-upload`,
+      { project_id, module_id, confirmed: true, ...(field_mapping ? { field_mapping } : {}),
+        ...(preserve_unmapped ? { preserve_unmapped: true } : {}),
+        ...(allow_project_defaults ? { allow_project_defaults: true } : {}),
+        ...(allow_observed_fields ? { allow_observed_fields: true } : {}) }, { timeout: 0 })
+  ).data,
+  openQtestBrowser: async (project_id: number) => (
+    await requirementsClient.post<{ message: string }>('/connections/qtest/browser', { project_id }, { timeout: 90_000 })
+  ).data,
+  uploadQtestNative: async (taskId: string, project_id: number) => (
+    await requirementsClient.post<QTestUploadResult>(`/tasks/${taskId}/qtest-native-upload`,
+      { project_id, confirmed: true, preserve_unmapped: true }, { timeout: 0 })
+  ).data,
   configuration: () => requirementsClient.get<Configuration>('/configuration'),
   submit: (options: AnalysisOptions, uploads: Uploads) => {
     const form = new FormData()
@@ -180,6 +286,14 @@ export const requirementsApi = {
   cancel: (taskId: string) => requirementsClient.post(`/tasks/${taskId}/cancel`),
   documentUrl: (taskId: string) => `/api/v1/tasks/${taskId}/document`,
   qtestUrl: (taskId: string) => `/api/v1/tasks/${taskId}/qtest-xlsx`,
+  prepareQtestBrowserImport: async (taskId: string, project_id: number) => (
+    await requirementsClient.get<{ project_id: number; module_id: number | null; qtest_url: string; download_url: string }>(
+      `/tasks/${taskId}/qtest-browser-import`, { params: { project_id } },
+    )
+  ).data,
+  downloadQtest: async (taskId: string) => (
+    await requirementsClient.get<Blob>(`/tasks/${taskId}/qtest-xlsx`, { responseType: 'blob' })
+  ).data,
   artifactsUrl: (taskId: string) => `/api/v1/tasks/${taskId}/artifacts.zip`,
   download: async (taskId: string) => (
     await requirementsClient.get<Blob>(`/tasks/${taskId}/document`, { responseType: 'blob' })

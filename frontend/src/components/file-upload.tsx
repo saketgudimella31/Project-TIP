@@ -20,15 +20,15 @@ export function FileUpload({
 }: FileUploadProps) {
   const input = useRef<HTMLInputElement>(null)
   return (
-    <section className={`rounded-lg border border-slate-300 bg-slate-50 ${compact ? 'p-3' : 'p-4'}`}>
+    <section className={`rounded-lg border border-dashed bg-background ${compact ? 'p-3' : 'p-4'}`}>
       <div className={compact ? 'flex flex-wrap items-center justify-between gap-3' : ''}>
         <div className={`flex items-center gap-3 ${compact ? '' : 'mb-4'}`}>
-          <span className="rounded-lg bg-blue-100 p-2 text-blue-800">
+          <span className="rounded-lg bg-secondary p-2 text-primary">
             <Icon className="h-5 w-5" aria-hidden="true" />
           </span>
           <div>
             <h3 className="font-semibold">{title}</h3>
-            {formats && <p className="mt-1 text-xs text-slate-600">{formats}</p>}
+            {formats && <p className="mt-1 text-xs text-muted-foreground">{formats}</p>}
           </div>
         </div>
         <input
@@ -47,8 +47,9 @@ export function FileUpload({
         />
         <Button
           type="button"
+          variant="outline"
           size={compact ? 'sm' : 'default'}
-          className={`${compact ? '' : 'w-full'} border border-primary bg-primary text-white shadow-sm hover:bg-primary/90`}
+          className={`${compact ? '' : 'w-full'} bg-card`}
           onClick={() => input.current?.click()}
         >
           <Upload className="mr-2 h-4 w-4" aria-hidden="true" />{action}

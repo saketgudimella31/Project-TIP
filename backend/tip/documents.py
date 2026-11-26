@@ -60,6 +60,8 @@ def mermaid_renderer_issue() -> str | None:
         "mermaid": frontend / "node_modules" / "mermaid" / "package.json",
         "jsdom": frontend / "node_modules" / "jsdom" / "package.json",
         "sharp": frontend / "node_modules" / "sharp" / "package.json",
+        "svgdom": frontend / "node_modules" / "svgdom" / "package.json",
+        "@resvg/resvg-js": frontend / "node_modules" / "@resvg" / "resvg-js" / "package.json",
     }
 
     missing = [name for name, path in packages.items() if not path.is_file()]
@@ -190,21 +192,17 @@ def _safe_mermaid_render_source(source: str) -> tuple[str, bool]:
         changed |= updated != sanitized
         sanitized = updated
 
-        # Mermaid flowchart nodes cannot safely contain unescaped double quotes
-        # inside bracket labels. Model output such as:
-        #   B2[Print "codebase-rag version <version>"]
-        # is parsed as STR and fails before PNG rendering. For the renderer-only
-        # compatibility copy, replace quotes and angle brackets in node labels
-        # while preserving the original Mermaid in AnalysisResult.
         safe_flow_lines = []
-        node_pattern = re.compile(r'(?P<prefix>\b[A-Za-z_][\w-]*\s*\[)(?P<label>.*?)(?P<suffix>\])')
+        node_pattern = re.compile(r'(?P<prefix>\b[A-Za-z_][\w-]*\s*\[)(?![\[(/\\])(?P<label>.*?)(?P<suffix>\])')
         for line in sanitized.splitlines():
             def clean_node(match):
                 label = match.group("label")
+                if len(label) >= 2 and label.startswith('"') and label.endswith('"'):
+                    label = label[1:-1]
                 cleaned = (label.replace('"', "'")
                            .replace("<", "(")
                            .replace(">", ")"))
-                return match.group("prefix") + cleaned + match.group("suffix")
+                return match.group("prefix") + '"' + cleaned + '"' + match.group("suffix")
             updated_line = node_pattern.sub(clean_node, line)
             changed |= updated_line != line
             safe_flow_lines.append(updated_line)
@@ -459,9 +457,11 @@ def create_document(
         document.add_heading(title, 1)
         for requirement in requirements:
             document.add_heading(requirement.id, 2)
-            for key, value in requirement.model_dump(exclude={"sourceEvidence", "id"}).items():
+            for key, value in requirement.model_dump(exclude={
+                "sourceEvidence": True, "id": True,
+                "childRequirements": {"__all__": {"sourceEvidence"}},
+            }).items():
                 document.add_paragraph(f"{key}: {value if value is not None else 'Not supplied'}")
-            document.add_paragraph(evidence_text(requirement.sourceEvidence, limit=10))
         if not requirements:
             document.add_paragraph("Not evidenced in the supplied artifacts.")
     document.add_heading("7. UML Diagrams", 1)
@@ -506,7 +506,6 @@ def create_document(
             f"Diagrams: {', '.join(trace.relevantGeneratedDiagrams)}\n"
             f"Design elements: {', '.join(trace.relevantDesignElements)}"
         )
-        document.add_paragraph(evidence_text(trace.sourceEvidence, limit=10))
     for title, entries in (
         ("9. Evidence Conflicts and Validation Items", [
             *result.evidenceConflicts, *result.warnings,

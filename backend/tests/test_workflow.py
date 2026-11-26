@@ -35,7 +35,7 @@ from tip.documents import (
 from tip.extraction import Extractor, jira_stories, selected_root, source_directory
 from tip.gateway import CLASS_COVERAGE_WARNING, Gateway, GatewayError, model_body, signed_headers
 from tip.models import (
-    AnalysisOptions, Artifact, ChildRequirement, ClassCoverage, InputContext, StoryEvidence,
+    AnalysisOptions, Artifact, ChildRequirement, ClassCoverage, Evidence, InputContext, StoryEvidence,
     SupportingInputs,
 )
 from tip.outputs import (
@@ -325,6 +325,9 @@ def test_qtest_export_supports_custom_field_headers_and_defaults(tmp_path, monke
     ("Must have", "Must have"),
     (" SHOULD  HAVE ", "Should have"),
     ("nice to have", "Nice to Have"),
+    (" low ", "Low"),
+    ("MEDIUM", "Medium"),
+    ("High", "High"),
     (None, None),
 ])
 def test_qtest_export_uses_exact_import_values_for_each_requirement(tmp_path, priority, expected):
@@ -345,7 +348,7 @@ def test_qtest_export_uses_exact_import_values_for_each_requirement(tmp_path, pr
     assert workbook["Cover Page"]["B6"].value == "Draft for Human Validation"
 
 
-@pytest.mark.parametrize("priority", ["High", "P1", 1])
+@pytest.mark.parametrize("priority", ["Critical", "P1", 1])
 def test_qtest_export_rejects_unmapped_priority_without_guessing(tmp_path, priority):
     artifact = Extractor(settings(tmp_path)).extract(
         "requirements.txt", b"The system shall display order status.", "RAW_REQUIREMENT",
@@ -898,6 +901,215 @@ def test_gateway_http_contract_and_truncated_output(tmp_path, monkeypatch):
     assert error.value.error_code == "insufficient_quota"
 
 
+@pytest.mark.parametrize("parameter", ["temperature", "top_p", "reasoning_effort", "verbosity"])
+@pytest.mark.parametrize("change", ["omit", "replace"])
+def test_gateway_blocks_silently_changed_generation_settings(tmp_path, monkeypatch, parameter, change):
+    config = settings(tmp_path, gateway_url="https://gateway.example/chat/completions",
+                      gateway_temperature=1.5, gateway_top_p=0.7,
+                      gateway_reasoning_effort="medium", gateway_verbosity="medium")
+    requests = []
+    client_type = httpx.Client
+    monkeypatch.setattr("tip.gateway.httpx.Client", lambda **kwargs: client_type(
+        transport=httpx.MockTransport(lambda request: requests.append(request)), **kwargs,
+    ))
+    body = config.generation_parameters()
+    if change == "omit":
+        del body[parameter]
+    else:
+        body[parameter] = None
+    gateway = Gateway(config)
+    try:
+        with pytest.raises(GatewayError, match=f"Configured parameter '{parameter}' was missing or changed"):
+            gateway._send(json.dumps(body).encode())
+        assert requests == []
+    finally:
+        gateway.close()
+
+
+@pytest.mark.parametrize("status", [400, 422, 500, 501, 200])
+@pytest.mark.parametrize("parameter", [
+    "temperature", "top_p", "reasoning_effort", "verbosity", "max_tokens",
+    "max_completion_tokens", "response_format", "messages", "stream",
+])
+def test_gateway_reports_parameter_rejection_without_retry_or_secret_leak(tmp_path, monkeypatch, status, parameter):
+    config = settings(tmp_path, gateway_url="https://gateway.example/chat/completions",
+                      gateway_app_consumer_key=SecretStr("synthetic-key"),
+                      gateway_hmac_secret=SecretStr("synthetic-secret"),
+                      gateway_temperature=1.5, gateway_top_p=0.7,
+                      gateway_reasoning_effort="medium", gateway_verbosity="medium", gateway_timeout=180)
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(status, json={
+            "error": {"code": "unsupported_parameter", "param": parameter, "message": "private-secret"},
+            "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}],
+        })
+
+    client_type = httpx.Client
+    monkeypatch.setattr("tip.gateway.httpx.Client",
+                        lambda **kwargs: client_type(transport=httpx.MockTransport(handle), **kwargs))
+    gateway = Gateway(config)
+    try:
+        with pytest.raises(GatewayError, match=f"rejected parameter '{parameter}'") as error:
+            gateway.complete_json("Return JSON", {"input": "Orders"})
+        assert error.value.status_code == status
+        assert "private-secret" not in str(error.value)
+        assert "did not retry with defaults" in str(error.value)
+        assert len(requests) == 1
+        sent = json.loads(requests[0].content)
+        assert {name: sent[name] for name in config.generation_parameters()} == {
+            "temperature": 1.5, "top_p": 0.7, "reasoning_effort": "medium", "verbosity": "medium",
+        }
+        assert requests[0].extensions["timeout"]["read"] == 180
+    finally:
+        gateway.close()
+
+
+def test_edited_settings_reach_actual_analysis_http_request(tmp_path, monkeypatch):
+    config = settings(tmp_path, gateway_url="https://gateway.example/chat/completions",
+                      gateway_app_consumer_key=SecretStr("synthetic-key"),
+                      gateway_hmac_secret=SecretStr("synthetic-secret"),
+                      gateway_temperature=1.5, gateway_top_p=0.7,
+                      gateway_reasoning_effort="medium", gateway_verbosity="medium", gateway_timeout=180,
+                      model_output_token_reserve=128000, model_input_token_budget=272000,
+                      model_context_token_limit=400000)
+    artifacts = Extractor(config).extract("orders.py", b"def order_status(): pass")
+    expected = sample_result("Orders", input_context(), artifacts)
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": expected.model_dump_json()}}],
+        })
+
+    client_type = httpx.Client
+    monkeypatch.setattr("tip.gateway.httpx.Client",
+                        lambda **kwargs: client_type(transport=httpx.MockTransport(handle), **kwargs))
+    gateway = Gateway(config)
+    try:
+        assert gateway.analyze("Orders", input_context(), artifacts) == expected
+    finally:
+        gateway.close()
+    assert len(requests) == 1
+    sent = json.loads(requests[0].content)
+    assert {name: sent[name] for name in (*config.generation_parameters(), "max_tokens")} == {
+        "temperature": 1.5, "top_p": 0.7, "reasoning_effort": "medium", "verbosity": "medium", "max_tokens": 128000,
+    }
+    assert requests[0].extensions["timeout"]["read"] == 180
+
+
+@pytest.mark.parametrize("status", [500, 501, 502, 503])
+@pytest.mark.parametrize("structured", [False, True])
+def test_gateway_failure_reports_safe_diagnostics(tmp_path, caplog, status, structured):
+    config = settings(
+        tmp_path, gateway_url="https://gateway.example/chat/completions",
+        gateway_model="azure-openai-4", gateway_app_consumer_key="synthetic-key",
+        gateway_hmac_secret="synthetic-secret",
+    )
+    requests = []
+    correlation_id = "5132e22e-132a-482d-a18a-3f7c664c8b47"
+
+    def handle(request):
+        requests.append(request)
+        if structured:
+            return httpx.Response(status, headers={"apim-request-id": correlation_id}, json={
+                "error": {"code": "deployment_not_found", "message": "private-response"},
+            })
+        return httpx.Response(status, headers={"x-request-id": "private-response"},
+                              text="<html>private-response</html>")
+
+    gateway = Gateway(config)
+    gateway.client.close()
+    gateway.client = httpx.Client(transport=httpx.MockTransport(handle))
+    try:
+        with pytest.raises(GatewayError) as error:
+            gateway.complete_json("Return JSON", {"input": "private-prompt"})
+    finally:
+        gateway.close()
+    message = str(error.value)
+    assert f"HTTP {status}" in message
+    assert "request model 'azure-openai-4'" in message
+    assert "did not identify a rejected parameter" in message
+    assert error.value.status_code == status
+    assert error.value.error_code == ("deployment_not_found" if structured else None)
+    if structured:
+        assert correlation_id in message and "deployment_not_found" in message
+    for secret in ("private-response", "private-prompt", "synthetic-key", "synthetic-secret"):
+        assert secret not in message and secret not in caplog.text
+    assert len(requests) == 1
+    assert message in caplog.text
+
+
+def test_evidence_omitted_nullable_fields_match_explicit_nulls():
+    required = {
+        "sourceType": "CODE", "sourceName": "synthetic.py",
+        "evidenceDescription": "The supplied function adds two numbers.",
+    }
+    omitted = Evidence.model_validate(required)
+    nullable = {"filePath", "symbol", "externalId", "section", "worksheet", "row", "lineStart", "lineEnd"}
+    explicit = Evidence.model_validate(required | dict.fromkeys(nullable))
+    assert omitted.model_dump() == explicit.model_dump()
+    for field in required:
+        with pytest.raises(ValidationError):
+            Evidence.model_validate({key: value for key, value in required.items() if key != field})
+    with pytest.raises(ValidationError, match="Invalid evidence line range"):
+        Evidence.model_validate(required | {"lineEnd": 2})
+
+
+@pytest.mark.parametrize("review_result", ["requirements", "empty", "invalid-evidence"])
+def test_gateway_reviews_empty_code_requirements_without_fabricating_results(tmp_path, monkeypatch, review_result):
+    config = settings(tmp_path)
+    context = input_context()
+    artifacts = Extractor(config).extract(
+        "code_graph.py", b"def test_empty_graph(graph):\n    assert graph.nodes() == []\n",
+    )
+    expected = sample_result("Graph", context, artifacts).model_dump()
+    expected["highLevelRequirements"][0].update({
+        "requirement": "The graph shall return no nodes when empty.",
+        "acceptanceCriterion": "Given an empty graph, nodes() returns an empty list.",
+        "implementationEvidenceStatus": "IMPLEMENTATION_NOT_EVIDENCED",
+        "validationNotes": "Only a test assertion was supplied; production implementation was not inspected.",
+    })
+    empty = json.loads(json.dumps(expected))
+    empty["highLevelRequirements"] = []
+    empty["requirementsToDesignTraceability"] = []
+    empty["limitations"] = ["No testable behavior identified by the model."]
+    if review_result == "invalid-evidence":
+        expected["highLevelRequirements"][0]["sourceEvidence"][0]["sourceName"] = "not-supplied.py"
+    requests = []
+
+    def send(body):
+        requests.append(json.loads(body))
+        return empty if len(requests) == 1 or review_result == "empty" else expected
+
+    gateway = Gateway(config)
+    monkeypatch.setattr(gateway, "_send", send)
+    try:
+        if review_result == "invalid-evidence":
+            with pytest.raises(GatewayError, match="after two correction attempts"):
+                gateway.analyze("Graph", context, artifacts)
+            assert len(requests) == 3
+        else:
+            result = gateway.analyze("Graph", context, artifacts)
+            assert len(requests) == 2
+            if review_result == "empty":
+                assert result.highLevelRequirements == []
+                assert result.nonFunctionalRequirements == []
+                assert any("no requirements were fabricated" in warning for warning in result.warnings)
+            else:
+                assert len(result.highLevelRequirements) == 1
+                assert result.highLevelRequirements[0].implementationEvidenceStatus == "IMPLEMENTATION_NOT_EVIDENCED"
+                assert any("second evidence review" in warning for warning in result.warnings)
+                validate_result(result, artifacts, context, "Graph")
+    finally:
+        gateway.close()
+    assert "Technical and internal capabilities" in requests[0]["messages"][0]["content"]
+    assert "test assertions" in requests[1]["messages"][1]["content"]
+    assert requests[0]["messages"][1]["content"] in requests[1]["messages"][1]["content"]
+
+
 def test_gateway_handles_inconsistent_class_coverage_conservatively(tmp_path, monkeypatch):
     artifacts = Extractor(settings(tmp_path)).extract(
         "orders.py", b"class Orders:\n    def status(self): return True\n",
@@ -946,6 +1158,295 @@ def test_gateway_does_not_hide_invalid_coverage_data(tmp_path, monkeypatch):
     with pytest.raises(GatewayError, match="after two correction attempts"):
         gateway.analyze("Orders", input_context(), artifacts)
     gateway.close()
+
+
+@pytest.fixture
+def supporting_response_case(tmp_path):
+    config = settings(tmp_path)
+    artifacts = [
+        Artifact(sourceType="DESIGN_DOCUMENT", sourceName=f"design-{index}.txt",
+                 content="The system shall display order status.")
+        for index in (1, 2)
+    ]
+    context = input_context(supportingInputs=SupportingInputs(
+        designDocumentsProvided=True, jiraUserStoriesProvided=False, rawRequirementsProvided=False,
+    ))
+    return config, context, artifacts, sample_result("Orders", context, artifacts).model_dump()
+
+
+@pytest.mark.parametrize("metadata_shape", ["missing", "partial"])
+def test_gateway_restores_known_metadata_without_inventing_analysis(supporting_response_case, monkeypatch, caplog, metadata_shape):
+    config, context, artifacts, valid = supporting_response_case
+    raw = json.loads(json.dumps(valid))
+    for field in ("documentInformation", "inputContext", "codebaseInventory"):
+        del raw[field]
+    if metadata_shape == "partial":
+        raw["documentInformation"] = {"targetApplication": "Orders"}
+        raw["inputContext"] = {"analysisMode": context.analysisMode}
+    for entry in raw["supportingArtifactInventory"]:
+        entry["processingStatus"] = " analyzed "
+    original = json.loads(json.dumps(raw))
+    calls = []
+
+    def send(body):
+        calls.append(body)
+        return raw
+
+    gateway = Gateway(config)
+    monkeypatch.setattr(gateway, "_send", send)
+    try:
+        result = gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    assert len(calls) == 1
+    assert raw == original
+    assert result.documentInformation.model_dump() == valid["documentInformation"]
+    assert result.inputContext == context
+    assert result.codebaseInventory == []
+    assert [entry.processingStatus for entry in result.supportingArtifactInventory] == ["ANALYZED", "ANALYZED"]
+    assert result.model_dump()["highLevelRequirements"] == valid["highLevelRequirements"]
+    assert any("request metadata" in warning for warning in result.warnings)
+    assert "request metadata" in caplog.text
+    validate_result(result, artifacts, context, "Orders")
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_gateway_recovers_only_missing_executive_summary(supporting_response_case, monkeypatch, missing):
+    config, context, artifacts, raw = supporting_response_case
+    expected = raw["applicationOverview"]["purpose"] if missing else raw["executiveSummary"]
+    if missing:
+        del raw["executiveSummary"]
+    original = json.loads(json.dumps(raw))
+    gateway = Gateway(config)
+    calls = []
+
+    def send(body):
+        calls.append(body)
+        return raw
+
+    monkeypatch.setattr(gateway, "_send", send)
+    try:
+        result = gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    assert len(calls) == 1
+    assert raw == original
+    assert result.executiveSummary == expected
+    assert any("model omitted executiveSummary" in warning for warning in result.warnings) == missing
+    assert result.model_dump(exclude={"executiveSummary", "warnings"}) == {
+        key: value for key, value in original.items() if key not in {"executiveSummary", "warnings"}
+    }
+    validate_result(result, artifacts, context, "Orders")
+
+
+@pytest.mark.parametrize("purpose", [None, "", "   ", 42])
+def test_gateway_does_not_invent_missing_executive_summary(supporting_response_case, monkeypatch, purpose):
+    config, context, artifacts, raw = supporting_response_case
+    del raw["executiveSummary"]
+    raw["applicationOverview"]["purpose"] = purpose
+    gateway = Gateway(config)
+    calls = []
+
+    def send(body):
+        calls.append(body)
+        return raw
+
+    monkeypatch.setattr(gateway, "_send", send)
+    try:
+        with pytest.raises(GatewayError, match="after two correction attempts.*executiveSummary"):
+            gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    assert len(calls) == 3
+    assert "executiveSummary" not in raw
+
+
+def test_gateway_summary_recovery_keeps_evidence_validation(supporting_response_case, monkeypatch):
+    config, context, artifacts, raw = supporting_response_case
+    del raw["executiveSummary"]
+    raw["highLevelRequirements"][0]["sourceEvidence"][0]["sourceName"] = "not-supplied.txt"
+    gateway = Gateway(config)
+    monkeypatch.setattr(gateway, "_send", lambda body: raw)
+    try:
+        with pytest.raises(GatewayError, match="after two correction attempts"):
+            gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+
+
+def test_gateway_correction_includes_invalid_response_and_preserves_input(supporting_response_case, monkeypatch):
+    config, context, artifacts, valid = supporting_response_case
+    invalid = json.loads(json.dumps(valid))
+    for field in ("documentInformation", "inputContext", "codebaseInventory"):
+        del invalid[field]
+    invalid["supportingArtifactInventory"][0]["processingStatus"] = "PROCESSED"
+    invalid["supportingArtifactInventory"][1]["processingStatus"] = "READY"
+    calls = []
+
+    def send(body):
+        request = json.loads(body)
+        calls.append(request)
+        content = request["messages"][1]["content"]
+        return valid if '"PROCESSED"' in content and '"READY"' in content else invalid
+
+    gateway = Gateway(config)
+    monkeypatch.setattr(gateway, "_send", send)
+    try:
+        result = gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    assert len(calls) == 2
+    assert calls[0]["messages"][1]["content"] in calls[1]["messages"][1]["content"]
+    assert calls[0]["model"] == calls[1]["model"]
+    assert calls[0]["max_tokens"] == calls[1]["max_tokens"]
+    assert any("regenerated a model batch" in warning for warning in result.warnings)
+    validate_result(result, artifacts, context, "Orders")
+
+
+@pytest.mark.parametrize("invalid", ["target", "context", "classification", "status", "requirements", "inventory"])
+def test_metadata_normalization_does_not_mask_invalid_model_content(supporting_response_case, monkeypatch, invalid):
+    config, context, artifacts, raw = supporting_response_case
+    if invalid == "target":
+        raw["documentInformation"]["targetApplication"] = "Another application"
+    elif invalid == "context":
+        raw["inputContext"]["analysisFocus"] = "A different focus"
+    elif invalid == "classification":
+        raw["documentInformation"]["classification"] = "Public"
+    elif invalid == "status":
+        raw["supportingArtifactInventory"][0]["processingStatus"] = "PROCESSED"
+    elif invalid == "requirements":
+        del raw["highLevelRequirements"]
+    else:
+        del raw["supportingArtifactInventory"]
+    calls = []
+
+    def send(body):
+        calls.append(body)
+        return raw
+
+    gateway = Gateway(config)
+    monkeypatch.setattr(gateway, "_send", send)
+    try:
+        with pytest.raises(GatewayError, match="after two correction attempts"):
+            gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    assert len(calls) == 3
+
+
+def test_metadata_normalization_does_not_invent_nonempty_code_inventory(tmp_path, monkeypatch):
+    config = settings(tmp_path)
+    artifacts = Extractor(config).extract("orders.py", b"def status(): return 'ready'")
+    context = input_context()
+    raw = sample_result("Orders", context, artifacts).model_dump()
+    del raw["codebaseInventory"]
+    gateway = Gateway(config)
+    monkeypatch.setattr(gateway, "_send", lambda body: raw)
+    try:
+        with pytest.raises(GatewayError, match="codebaseInventory"):
+            gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    assert "codebaseInventory" not in raw
+
+
+@pytest.mark.parametrize("limit", ["characters", "tokens"])
+def test_correction_omits_only_oversized_model_feedback_not_input(tmp_path, caplog, limit):
+    config = settings(
+        tmp_path, max_model_characters=1500 if limit == "characters" else 10000,
+        model_input_token_budget=1500 if limit == "tokens" else 10000,
+    )
+    original = {
+        "model": "test-model", "max_tokens": 100, "temperature": 0.4,
+        "messages": [{"role": "system", "content": "Return JSON"},
+                     {"role": "user", "content": "Preserve this entire supplied input."}],
+    }
+    raw = {"invalid": "oversized-output-" * 400}
+    gateway = Gateway(config)
+    try:
+        request = json.loads(gateway._correction_body(original, raw, "Invalid response field"))
+    finally:
+        gateway.close()
+    assert request["messages"][1]["content"].endswith(original["messages"][1]["content"])
+    assert request["messages"][0] == original["messages"][0]
+    assert "Previous response JSON omitted to fit the context budget" in request["messages"][1]["content"]
+    assert raw["invalid"] not in request["messages"][1]["content"]
+    assert request["model"] == original["model"] and request["temperature"] == 0.4
+    assert request["max_tokens"] == 100
+    assert "original input evidence is unchanged" in caplog.text
+
+
+def test_correction_stops_if_original_input_and_feedback_cannot_fit(tmp_path):
+    config = settings(tmp_path, max_model_characters=400)
+    request = {"model": "test-model", "max_tokens": 100,
+               "messages": [{"role": "system", "content": "Return JSON"},
+                            {"role": "user", "content": "Original evidence"}]}
+    gateway = Gateway(config)
+    try:
+        with pytest.raises(GatewayError, match="correction would exceed the context limit"):
+            gateway._correction_body(request, {"invalid": True}, "Invalid response")
+    finally:
+        gateway.close()
+
+
+def test_request_supplies_required_output_metadata(supporting_response_case):
+    config, context, artifacts, valid = supporting_response_case
+    request = json.loads(model_body("Orders", context, artifacts, config))
+    payload = json.loads(request["messages"][1]["content"].split("\n", 1)[1])
+    assert payload["Required_Output_Metadata"] == {
+        "documentInformation": valid["documentInformation"],
+        "inputContext": context.model_dump(),
+        "codebaseInventory": [],
+    }
+    assert "PROCESSED, READY, SUCCESS, or VERIFIED" in request["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("invalid_status", [False, True])
+def test_supporting_metadata_repair_publishes_only_valid_reports(tmp_path, monkeypatch, invalid_status):
+    app = create_app(settings(tmp_path, gateway_url="https://synthetic.example/completions"))
+    calls = []
+
+    def send(body):
+        request = json.loads(body)
+        original = request["messages"][1]["content"]
+        payload = json.loads(original[original.index('{"Target_Application"'):])
+        artifacts = [Artifact.model_validate(item) for item in payload["Design_Document_Data"]]
+        context = InputContext.model_validate(payload["Input_Context"])
+        raw = sample_result("Orders", context, artifacts).model_dump()
+        for field in ("documentInformation", "inputContext", "codebaseInventory"):
+            del raw[field]
+        for item in raw["supportingArtifactInventory"]:
+            item["processingStatus"] = "UNRECOGNIZED" if invalid_status else " analyzed "
+        calls.append(body)
+        return raw
+
+    monkeypatch.setattr(app.state.manager.gateway, "_send", send)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/analysis", data={"options": json.dumps({"target_application": "Orders"})},
+            files=[("design_files", ("design-a.txt", b"Display order status.", "text/plain")),
+                   ("design_files", ("design-b.txt", b"Display shipment status.", "text/plain"))],
+        )
+        assert response.status_code == 202, response.text
+        task_id = response.json()["task_id"]
+        task = wait_task(client, task_id)
+        document = client.get(f"/api/v1/tasks/{task_id}/document")
+        workbook = client.get(f"/api/v1/tasks/{task_id}/qtest-xlsx")
+        if invalid_status:
+            assert task["status"] == "failed"
+            assert len(calls) == 3
+            assert document.status_code == workbook.status_code == 409
+        else:
+            assert task["status"] == "success", task.get("error")
+            assert len(calls) == 1
+            assert document.status_code == workbook.status_code == 200
+            assert zipfile.is_zipfile(io.BytesIO(document.content))
+            assert zipfile.is_zipfile(io.BytesIO(workbook.content))
+            analysis = task["result"]["analysis"]
+            assert analysis["documentInformation"]["targetApplication"] == "Orders"
+            assert analysis["codebaseInventory"] == []
+            assert len(analysis["supportingArtifactInventory"]) == 2
+            assert all(item["processingStatus"] == "ANALYZED" for item in analysis["supportingArtifactInventory"])
 
 
 @pytest.mark.parametrize("invalid_field, invalid_value", [
@@ -1145,6 +1646,22 @@ def test_missing_mermaid_script_has_actionable_configuration_error(tmp_path, mon
     assert "Sync the current backend files" in issue
 
 
+@pytest.mark.parametrize("missing", ["svgdom", "@resvg/resvg-js"])
+def test_mermaid_renderer_checks_measurement_and_raster_dependencies(tmp_path, monkeypatch, missing):
+    script = tmp_path / "render-mermaid.mjs"
+    script.write_text("", encoding="utf-8")
+    for package in ("mermaid", "jsdom", "sharp", "svgdom", "@resvg/resvg-js"):
+        if package == missing:
+            continue
+        manifest = tmp_path / "node_modules" / package / "package.json"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr("tip.documents._renderer_paths", lambda: (tmp_path, script))
+    monkeypatch.setattr("tip.documents.shutil.which", lambda _: "/usr/bin/node")
+    issue = mermaid_renderer_issue()
+    assert missing in issue and "npm install" in issue
+
+
 def test_mermaid_renderer_error_reports_native_panic_cause(tmp_path, monkeypatch):
     artifacts = Extractor(settings(tmp_path)).extract("orders.py", b"def order_status(): pass")
     result = sample_result("Orders", input_context(), artifacts, with_diagram=True)
@@ -1318,6 +1835,24 @@ def test_mermaid_rendering_and_word_embedding(tmp_path):
         assert "Graphical rendering is unavailable" not in xml
         assert "How to read it" in xml
 
+def test_long_vertical_mermaid_flow_renders_within_local_timeout(tmp_path):
+    if not mermaid_renderer_configured():
+        pytest.skip("Install the frontend renderer dependencies to exercise Mermaid rendering")
+    artifacts = Extractor(settings(tmp_path)).extract("report.py", b"def generate_report(): pass")
+    result = sample_result("Reporting", input_context(), artifacts, with_diagram=True)
+    source = "flowchart TD\n" + "\n".join(
+        f"Stage{index}[Execute report query {index}, collect result rows and close resources] --> "
+        f"Stage{index + 1}[Execute report query {index + 1}, collect result rows and close resources]"
+        for index in range(18)
+    )
+    diagram = result.umlDiagrams.componentDiagram.model_copy(update={"mermaid": source})
+    image = render_diagram(diagram)
+    assert image.startswith(b"\x89PNG\r\n\x1a\n")
+    assert int.from_bytes(image[16:20], "big") == 1600
+    assert int.from_bytes(image[20:24], "big") > 1600
+    assert diagram.mermaid == source
+
+
 def test_labeled_class_diagram_renders_without_native_resvg_panic(
     tmp_path,
     monkeypatch,
@@ -1401,6 +1936,49 @@ def test_labeled_class_diagram_renders_without_native_resvg_panic(
     assert zipfile.is_zipfile(
         io.BytesIO(create_business_document(result, rendered))
     )
+
+
+@pytest.mark.parametrize("label", [
+    "Download document via /api/v1/tasks/{task_id}/document",
+    'Download document (DOCX) for "task"',
+])
+def test_mermaid_fallback_quotes_syntax_in_rectangular_labels(label):
+    from tip.documents import _safe_mermaid_render_source
+
+    source = f"flowchart LR\n  USER[Caller]\n  USER --> DOC[{label}]\n"
+    safe, changed = _safe_mermaid_render_source(source)
+    assert changed
+    expected_label = label.replace('"', "'")
+    assert f'DOC["{expected_label}"]' in safe
+    assert 'USER --> DOC' in safe
+    second, changed_again = _safe_mermaid_render_source(safe)
+    assert second == safe and not changed_again
+
+
+def test_mermaid_api_path_label_renders_and_embeds_without_changing_source(tmp_path):
+    if not mermaid_renderer_configured():
+        pytest.skip("Install the frontend renderer dependencies to exercise Mermaid rendering")
+    artifacts = Extractor(settings(tmp_path)).extract("graph_tests.py", b"def test_download(): pass")
+    result = sample_result("TIP API", input_context(), artifacts)
+    source = (
+        "flowchart LR\n"
+        "  USER[API caller]\n"
+        "  USER --> DOC[Download document via /api/v1/tasks/{task_id}/document]\n"
+    )
+    result.umlDiagrams.useCaseDiagram = result.umlDiagrams.useCaseDiagram.model_copy(update={
+        "generated": True, "title": "TIP API use cases evidenced in graph tests",
+        "description": "Document download use case.", "mermaid": source, "reason": "",
+        "sourceEvidence": result.highLevelRequirements[0].sourceEvidence,
+    })
+    rendered = render_generated_diagrams(result)
+    image = rendered["useCaseDiagram"]
+    assert image.startswith(b"\x89PNG\r\n\x1a\n")
+    assert int.from_bytes(image[16:20], "big") == 1600
+    assert result.umlDiagrams.useCaseDiagram.mermaid == source
+    document = create_document(result, rendered)
+    with zipfile.ZipFile(io.BytesIO(document)) as archive:
+        assert any(name.startswith("word/media/") for name in archive.namelist())
+        assert "<w:drawing>" in archive.read("word/document.xml").decode()
 
 
 def test_component_diagram_retries_with_safe_mermaid_source(

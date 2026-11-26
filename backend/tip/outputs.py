@@ -353,20 +353,6 @@ def _plain_description(requirement: dict) -> str:
     if criteria:
         sections.extend(["", "Acceptance Criteria:"])
         sections.extend(f"- {strip_html(item)}" for item in criteria)
-    evidence = requirement.get("evidenceReferences") or []
-    if evidence:
-        sections.extend(["", "Evidence:"])
-        for item in evidence:
-            location = item["sourceName"]
-            if item.get("sourceSymbol"):
-                location += f" → {item['sourceSymbol']}"
-            if item.get("sourceBranch"):
-                location += f" → {item['sourceBranch']}"
-            if item.get("sectionName"):
-                location += f" / {item['sectionName']}"
-            if item.get("startLine"):
-                location += f" → lines {item['startLine']}–{item['endLine'] or item['startLine']}"
-            sections.append(f"- {strip_html(location)}")
     return "\n".join(sections)
 
 
@@ -377,6 +363,9 @@ def _qtest_priority(value, requirement_id: str) -> str:
         "must have": "Must have",
         "should have": "Should have",
         "nice to have": "Nice to Have",
+        "low": "Low",
+        "medium": "Medium",
+        "high": "High",
     }
     if isinstance(value, str):
         normalized = " ".join(value.split()).casefold()
@@ -384,7 +373,7 @@ def _qtest_priority(value, requirement_id: str) -> str:
             return allowed[normalized]
     raise ValueError(
         f"qTest priority for {requirement_id} is not supported: {value!r}. "
-        "Use Must have, Should have, or Nice to Have, or leave priority unspecified; "
+        "Use Must have, Should have, Nice to Have, Low, Medium, or High, or leave priority unspecified; "
         "TIP will not guess a mapping."
     )
 
@@ -565,20 +554,6 @@ def create_final_document(
             document.add_paragraph("Acceptance criteria")
             for criterion in requirement["acceptanceCriteria"]:
                 document.add_paragraph(criterion, style="List Bullet")
-        document.add_paragraph("Evidence")
-        if requirement["evidenceReferences"]:
-            for evidence in requirement["evidenceReferences"]:
-                label = evidence["sourceName"]
-                for field in ("sourceSymbol", "sourceBranch"):
-                    if evidence.get(field):
-                        label += f" → {evidence[field]}"
-                if evidence.get("sectionName"):
-                    label += f" / {evidence['sectionName']}"
-                if evidence.get("startLine"):
-                    label += f" → lines {evidence['startLine']}–{evidence['endLine'] or evidence['startLine']}"
-                document.add_paragraph(label, style="List Bullet")
-        else:
-            document.add_paragraph("No source evidence was recorded.")
         if project["sourceCodeSupplied"]:
             document.add_paragraph(
                 "Technical evidence is limited to the analyzed code and cited source locations."

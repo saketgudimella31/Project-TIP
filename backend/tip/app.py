@@ -10,17 +10,19 @@ import sqlite3
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
-from starlette.concurrency import run_in_threadpool
-
-from .qtest import QTestError, upload_requirements
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.datastructures import UploadFile
 
 from .config import Settings
+from .connections import ConnectionSessions, connection_router
+from .qtest import QTestError, upload_requirements, workbook_requirements
+from .qtest_browser import QTestBrowser
+from .qtest_logging import QTestAudit
 from .documents import mermaid_renderer_configured, mermaid_renderer_issue
 from .extraction import Extractor, safe_path, source_directory
 from .gateway import Gateway, prompt_file_issue
@@ -60,6 +62,24 @@ class ProcessDirectoryRequest(BaseModel):
     recursive: bool = True
 
 
+class QTestUploadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: int = Field(strict=True, gt=0)
+    module_id: int | None = Field(default=None, strict=True, gt=0)
+    confirmed: bool = False
+    field_mapping: dict | None = None
+    preserve_unmapped: bool = Field(default=False, strict=True)
+    allow_project_defaults: bool = Field(default=False, strict=True)
+    allow_observed_fields: bool = Field(default=False, strict=True)
+
+
+class QTestNativeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: int = Field(strict=True, gt=0)
+    confirmed: bool = Field(default=False, strict=True)
+    preserve_unmapped: bool = Field(default=False, strict=True)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     config = settings or Settings()
     graph_path = config.data_dir / ("code.kuzu" if config.graph_backend == "kuzu" else "code-graph.sqlite3")
@@ -77,10 +97,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         max_knowledge_characters=config.max_knowledge_index_characters,
     )
     manager = TaskManager(config, store, Gateway(config))
-    
- 
-    
-    
+    qtest_audit = QTestAudit(config.data_dir / "logs" / "qtest.log")
+    sessions = ConnectionSessions(config, audit=qtest_audit)
+    qtest_browser = QTestBrowser(config.qtest_base_url, store)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -88,15 +107,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            qtest_browser.close()
             manager.close()
+            sessions.clear()
             graph.close()
+            qtest_audit.close()
 
     app = FastAPI(title="Test Intelligence Platform", version="1.0.0", lifespan=lifespan)
     app.state.manager = manager
     app.state.store = store
     app.state.graph = graph
     app.state.knowledge = knowledge
-    app.include_router(create_rag_router(store, knowledge, manager.gateway, config))
+    app.state.connections = sessions
+    app.state.qtest_browser = qtest_browser
+    app.include_router(connection_router(sessions, qtest_browser.disconnect))
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, error: RequestValidationError):
+        return JSONResponse(status_code=422, content={"detail": "Invalid request fields"})
+
+    @app.get("/api/v1/models")
+    def model_profiles():
+        profiles = []
+        for profile in config.model_profiles():
+            selected = config.for_analysis(profile.id, None)
+            profiles.append({**profile.model_dump(), "defaults": {
+                **selected.generation_parameters(),
+                "max_output_tokens": selected.model_output_token_reserve,
+                "request_timeout_seconds": selected.gateway_timeout,
+            }})
+        return {"models": profiles}
+    app.include_router(create_rag_router(store, knowledge, manager.gateway, config, sessions))
     app.include_router(create_tip_sse_router(store))
 
     @app.middleware("http")
@@ -131,7 +172,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "analysis_persistence": sqlite_connected,
                 "analysis_prompts_configured": prompt_issue is None,
                 "gateway_configured": bool(config.gateway_url),
-                "gateway_auth_configured": config.gateway_auth_configured,
+                "gateway_auth_configured": sessions.gateway is not None if config.require_connection_sessions else config.gateway_auth_configured,
                 "rag_configured": bool(config.rag_base_url),
                 "jira_configured": bool(config.jira_base_url and config.jira_token.get_secret_value()),
                 "diagram_renderer_configured": mermaid_renderer_configured(),
@@ -148,7 +189,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         prompt_issue = prompt_file_issue()
         return {
             "gateway_configured": bool(config.gateway_url),
-            "gateway_auth_configured": config.gateway_auth_configured,
+            "gateway_auth_configured": sessions.gateway is not None if config.require_connection_sessions else config.gateway_auth_configured,
             "analysis_prompts_configured": prompt_issue is None,
             "analysis_prompt_issue": prompt_issue,
             "rag_configured": bool(config.rag_base_url),
@@ -162,7 +203,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "semantic_search": config.embedding_provider == "sentence_transformers",
             "diagram_renderer_configured": mermaid_renderer_configured(),
             "diagram_renderer_issue": mermaid_renderer_issue(),
-            "jira_configured": bool(config.jira_base_url and config.jira_token.get_secret_value()),
+            "jira_configured": bool(config.jira_base_url),
             "server_directories_enabled": config.local_source_root is not None,
             "max_upload_bytes": config.max_upload_bytes,
             "max_extracted_bytes": config.max_extracted_bytes,
@@ -194,9 +235,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/v1/metrics", response_class=Response)
     def metrics():
         return Response(store.metrics(), media_type="text/plain")
-    
-    
-    
 
     def submit(metadata, operation, cleanup=None):
         try:
@@ -247,6 +285,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     raise HTTPException(422, [
                         {"loc": list(e["loc"]), "msg": e["msg"]} for e in error.errors()
                     ]) from error
+                try:
+                    analysis_config = sessions.analysis_settings(uses_jira=bool(options.jira_issue_keys))
+                except ValueError as error:
+                    raise HTTPException(401, str(error)) from None
+                try:
+                    analysis_config = analysis_config.for_analysis(**options.model_settings())
+                except ValueError as error:
+                    raise HTTPException(422, str(error)) from None
                 total = 0
                 for name, value in form.multi_items():
                     if name == "options":
@@ -290,7 +336,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             response = submit(
                 {"kind": "analysis", "target_application": options.target_application,
                  "mode": options.analysis_mode},
-                lambda task_id: manager.analyze(task_id, options, uploads),
+                lambda task_id: manager.analyze(
+                    task_id, options, uploads,
+                    analysis_config if config.require_connection_sessions or sessions.gateway is not None
+                    or any(value is not None for value in options.model_settings().values()) else None,
+                ),
                 cleanup=cleanup_uploads,
             )
             submitted = True
@@ -317,6 +367,66 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not task:
             raise HTTPException(404, "Task not found")
         return task
+
+    @app.post("/api/v1/connections/qtest/browser")
+    def open_qtest_browser(body: QTestNativeRequest):
+        try:
+            sessions.qtest_destination(body.project_id)
+            return qtest_browser.call("open", body.project_id)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+
+    @app.post("/api/v1/tasks/{task_id}/qtest-native-upload")
+    def native_qtest_upload(task_id: str, body: QTestNativeRequest):
+        task = require_task(task_id)
+        if not body.confirmed:
+            raise HTTPException(400, "Review and confirm the report before native import")
+        payload = store.canonical_json(task_id)
+        workbook = store.qtest_xlsx(task_id)
+        if task["status"] != "success" or payload is None or workbook is None:
+            raise HTTPException(409, "The generated qTest workbook is not ready")
+        try:
+            destination = sessions.qtest_destination(body.project_id)
+            revision = sessions.revisions["qtest"]
+
+            def authorize():
+                if (sessions.qtest_destination(body.project_id) != destination
+                        or sessions.revisions["qtest"] != revision):
+                    raise QTestError("The qTest connection changed. No native import was submitted.")
+
+            return qtest_browser.call("upload", task_id, body.project_id, destination[1], workbook,
+                                     json.loads(payload)["requirements"], body.preserve_unmapped, authorize)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+
+    @app.post("/api/v1/tasks/{task_id}/qtest-upload")
+    def qtest_upload(task_id: str, body: QTestUploadRequest):
+        task = require_task(task_id)
+        if not body.confirmed:
+            raise HTTPException(400, "Confirm creation of requirements in qTest before uploading")
+        payload = store.canonical_json(task_id)
+        if task["status"] != "success" or payload is None:
+            raise HTTPException(409, "Canonical requirements are not ready")
+        try:
+            token, module_id = sessions.qtest_destination(body.project_id)
+            if body.module_id is not None and body.module_id != module_id:
+                raise ValueError("Set the optional module on the dashboard qTest verification form")
+            workbook = store.qtest_xlsx(task_id)
+            if workbook is None:
+                raise HTTPException(409, "The generated qTest XLSX workbook is not ready")
+            return upload_requirements(
+                store, config.qtest_base_url, task_id, body.project_id, token,
+                workbook_requirements(workbook, json.loads(payload)["requirements"]), module_id,
+                audit=qtest_audit,
+                **({"field_mapping": body.field_mapping} if body.field_mapping is not None else {}),
+                **({"preserve_unmapped": True} if body.preserve_unmapped else {}),
+                **({"allow_project_defaults": True} if body.allow_project_defaults else {}),
+                **({"allow_observed_fields": True} if body.allow_observed_fields else {}),
+            )
+        except QTestError as error:
+            raise HTTPException(502, str(error)) from None
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
 
     @app.get("/api/v1/tasks/stats")
     def queue_stats():
@@ -378,6 +488,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     f'attachment; filename="TIP-Final-Requirements-{filename}.docx"',
             },
         )
+
+    @app.get("/api/v1/tasks/{task_id}/qtest-browser-import")
+    def prepare_qtest_browser_import(task_id: str, project_id: int = Query(gt=0)):
+        task = require_task(task_id)
+        try:
+            _, module_id = sessions.qtest_destination(project_id)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        workbook = store.qtest_xlsx(task_id)
+        if task["status"] != "success" or workbook is None:
+            raise HTTPException(409, "qTest requirements workbook is not ready")
+        if len(workbook) > 10 * 1024 * 1024:
+            raise HTTPException(400, "The saved XLSX exceeds qTest's 10 MB native import limit")
+        return JSONResponse(content={
+            "project_id": project_id,
+            "module_id": module_id,
+            "qtest_url": f"{config.qtest_base_url.rstrip('/')}/p/{project_id}/portal/project#tab=requirements",
+            "download_url": f"/api/v1/tasks/{task_id}/qtest-xlsx",
+        }, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v1/tasks/{task_id}/qtest-xlsx")
     def download_qtest_workbook(task_id: str):
@@ -639,58 +768,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return response.json()
         except (httpx.HTTPError, json.JSONDecodeError) as error:
             raise HTTPException(502, "Graph service returned an invalid response or is unavailable") from error
-        
-    @app.post("/api/v1/tasks/{task_id}/qtest-upload")
-    async def upload_qtest(task_id: str, request: Request):
-        task = require_task(task_id)
-        payload = store.canonical_json(task_id)
-        if task["status"] != "success" or payload is None:
-            raise HTTPException(409, "Canonical requirements are not ready")
-
-        try:
-            body = await request.json()
-        except (ValueError, UnicodeDecodeError):
-            raise HTTPException(400, "Invalid upload request") from None
-
-        if not isinstance(body, dict):
-            raise HTTPException(400, "Invalid upload request")
-
-        project_id = body.get("project_id")
-        module_id = body.get("module_id")
-        token = body.get("token")
-        if (
-            type(project_id) is not int or project_id <= 0
-            or (
-                module_id is not None
-                and (type(module_id) is not int or module_id <= 0)
-            )
-            or not isinstance(token, str)
-            or not token.strip()
-            or len(token) > 4096
-            or body.get("confirmed") is not True
-        ):
-            raise HTTPException(
-                400, "Provide a project ID, token, and explicit confirmation"
-            )
-
-        token = token.strip()
-        if token.lower().startswith("bearer "):
-            token = token[7:].strip()
-        if not re.fullmatch(r"[!-~]+", token):
-            raise HTTPException(400, "Invalid qTest token")
-
-        try:
-            return await run_in_threadpool(
-                upload_requirements,
-                store,
-                config.qtest_base_url,
-                task_id,
-                project_id,
-                token,
-                json.loads(payload)["requirements"],
-                module_id,
-            )
-        except QTestError as error:
-            raise HTTPException(400, str(error)) from None
 
     return app

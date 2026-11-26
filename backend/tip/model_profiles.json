@@ -1,0 +1,14 @@
+[
+  {"id":"azure-openai-4o-east","request_model":"azure-openai-4o-east","input_token_budget":120000,"output_token_reserve":8000,"context_token_limit":128000,"supports_temperature":false},
+  {"id":"azure-openai-4o-east-2024-08-06","request_model":"azure-openai-4o-east-2024-08-06","input_token_budget":120000,"output_token_reserve":8000,"context_token_limit":128000,"supports_temperature":false},
+  {"id":"azure-openai-4o-mini-east","request_model":"azure-openai-4o-mini-east","input_token_budget":120000,"output_token_reserve":8000,"context_token_limit":128000,"supports_temperature":false},
+  {"id":"azure-openai-4o-mini-east-2024-07-18","request_model":"azure-openai-4o-mini-east-2024-07-18","input_token_budget":120000,"output_token_reserve":8000,"context_token_limit":128000,"supports_temperature":false},
+  {"id":"azure-openai-4-east","request_model":"azure-openai-4-east","input_token_budget":120000,"output_token_reserve":8000,"context_token_limit":128000,"supports_temperature":false},
+  {"id":"azure-openai-o3-mini","request_model":"azure-openai-o3-mini","input_token_budget":96000,"output_token_reserve":32000,"context_token_limit":128000,"supports_temperature":false},
+  {"id":"azure-openai-o4-mini","request_model":"azure-openai-o4-mini","input_token_budget":96000,"output_token_reserve":32000,"context_token_limit":128000,"supports_temperature":false},
+  {"id":"azure-openai-4.1","request_model":"azure-openai-4.1","input_token_budget":96000,"output_token_reserve":32000,"context_token_limit":128000,"supports_temperature":false},
+  {"id":"azure-openai-4.1-nano","request_model":"azure-openai-4.1-nano","input_token_budget":96000,"output_token_reserve":32000,"context_token_limit":128000,"supports_temperature":false},
+  {"id":"azure-openai-4.1-mini","request_model":"azure-openai-4.1-mini","input_token_budget":96000,"output_token_reserve":32000,"context_token_limit":128000,"supports_temperature":false},
+  {"id":"azure-openai-5-1","request_model":"azure-openai-5-1","input_token_budget":272000,"output_token_reserve":128000,"context_token_limit":400000,"supports_temperature":false},
+  {"id":"azure-openai-5-2","request_model":"azure-openai-5-2","input_token_budget":272000,"output_token_reserve":128000,"context_token_limit":400000,"supports_temperature":false}
+]

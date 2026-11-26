@@ -45,14 +45,14 @@ class InputContext(StrictModel):
 class Evidence(StrictModel):
     sourceType: SourceType
     sourceName: str
-    filePath: str | None
-    symbol: str | None
-    externalId: str | None
-    section: str | None
-    worksheet: str | None
-    row: int | None = Field(ge=1)
-    lineStart: int | None = Field(ge=1)
-    lineEnd: int | None = Field(ge=1)
+    filePath: str | None = None
+    symbol: str | None = None
+    externalId: str | None = None
+    section: str | None = None
+    worksheet: str | None = None
+    row: int | None = Field(default=None, ge=1)
+    lineStart: int | None = Field(default=None, ge=1)
+    lineEnd: int | None = Field(default=None, ge=1)
     evidenceDescription: str = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -173,12 +173,12 @@ class Diagrams(StrictModel):
 
 
 class DocumentInformation(StrictModel):
-    projectName: Literal["Test Intelligence Platform (TIP)"]
+    projectName: Literal["Test Intelligence Platform (TIP)"] = "Test Intelligence Platform (TIP)"
     targetApplication: str
-    documentType: Literal["Evidence-Derived Requirements and UML Design"]
-    version: Literal["1.0"]
-    status: Literal["Draft for Human Validation"]
-    classification: Literal["Fiserv Internal Use Only"]
+    documentType: Literal["Evidence-Derived Requirements and UML Design"] = "Evidence-Derived Requirements and UML Design"
+    version: Literal["1.0"] = "1.0"
+    status: Literal["Draft for Human Validation"] = "Draft for Human Validation"
+    classification: Literal["Fiserv Internal Use Only"] = "Fiserv Internal Use Only"
 
 
 class AnalysisScope(StrictModel):
@@ -326,8 +326,24 @@ class StoryEvidence(StrictModel):
     priority: str | None = Field(default=None, max_length=100)
 
 
-class AnalysisOptions(StrictModel):
+class GenerationOptions(StrictModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model: str | None = Field(default=None, min_length=1, max_length=200)
+    temperature: float | None = Field(default=None, ge=0, le=2, allow_inf_nan=False)
+    max_output_tokens: int | None = Field(default=None, strict=True, ge=1)
+    request_timeout_seconds: int | None = Field(default=None, strict=True, ge=1, le=600)
+    top_p: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None = None
+    verbosity: Literal["low", "medium", "high"] | None = None
+    allow_unverified_parameters: bool = Field(default=False, strict=True)
+    def model_settings(self) -> dict:
+        return self.model_dump(include={
+            "model", "temperature", "max_output_tokens", "request_timeout_seconds",
+            "top_p", "reasoning_effort", "verbosity",
+        }) | ({"allow_unverified_parameters": True} if self.allow_unverified_parameters else {})
+
+
+class AnalysisOptions(GenerationOptions):
     target_application: str = Field(min_length=1, max_length=200)
     memory_project_id: str | None = Field(default=None, min_length=1, max_length=200)
     analysis_mode: Literal["FULL", "INCREMENTAL", "UNKNOWN"] = "INCREMENTAL"
