@@ -28,6 +28,25 @@ it('uses matching typed connection/model routes and session-only qTest upload', 
   expect(client.post).toHaveBeenCalledWith('/tasks/task/qtest-upload', { project_id: 7, module_id: null, confirmed: true }, { timeout: 0 })
 })
 
+it('fetches supporting evidence with identifiers only and the saved service session', async () => {
+  const imported = { files: [{ name: 'jira-TIP-123.json', content: 'source evidence' }] }
+  client.post.mockResolvedValue({ data: imported })
+  expect(await requirementsApi.fetchJiraEvidence(['TIP-123'])).toEqual(imported)
+  expect(client.post).toHaveBeenLastCalledWith('/connections/jira/evidence', { issue_keys: ['TIP-123'] }, { timeout: 0 })
+  expect(client.post).toHaveBeenCalledOnce()
+})
+
+it('fetches application names using the saved session and supports cancellation', async () => {
+  const signal = new AbortController().signal
+  const catalog = { project_id: 232, field_id: 299, applications: [{ label: 'APM0001453|ERESXPRESS|ACH', value: '71' }] }
+  client.get.mockResolvedValue({ data: catalog })
+  expect(await requirementsApi.qtestApplications(232, signal)).toEqual(catalog)
+  expect(client.get).toHaveBeenCalledExactlyOnceWith('/connections/qtest/applications', {
+    params: { project_id: 232 }, timeout: 0, signal,
+  })
+  expect(client.post).not.toHaveBeenCalled()
+})
+
 it('opens the managed browser and submits a confirmed native import without credentials', async () => {
   await requirementsApi.openQtestBrowser(7)
   expect(client.post).toHaveBeenCalledWith('/connections/qtest/browser', { project_id: 7 }, { timeout: 90_000 })
@@ -71,6 +90,13 @@ it('approves observed-field mapping without enabling the defaults-only fallback'
   await requirementsApi.uploadQtest('task', 71, 69, undefined, true, false, true)
   expect(client.post).toHaveBeenCalledWith('/tasks/task/qtest-upload', {
     project_id: 71, module_id: 69, confirmed: true, preserve_unmapped: true, allow_observed_fields: true,
+  }, { timeout: 0 })
+})
+
+it('requests workbook-only Description without enabling metadata preservation', async () => {
+  await requirementsApi.uploadQtest('task', 71, 69, undefined, false, false, true, true)
+  expect(client.post).toHaveBeenCalledWith('/tasks/task/qtest-upload', {
+    project_id: 71, module_id: 69, confirmed: true, allow_observed_fields: true, omit_unmapped: true,
   }, { timeout: 0 })
 })
 

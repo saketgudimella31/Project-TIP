@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { requirementsApi } from '../lib/requirements-api'
 import { DocumentDownload } from './document-download'
@@ -47,54 +47,72 @@ it('offers only API import without mapping, manual, or browser automation contro
   expect(screen.queryByText('Manual Excel import')).toBeNull()
   expect(screen.queryByText('Administrator-provided field mapping (optional)')).toBeNull()
   expect(screen.queryByText(/Create requirements using your saved qTest API token/)).toBeNull()
-  expect(screen.getByRole('button', { name: 'Import via qTest API' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Upload to qTest' })).toBeDisabled()
   expect(screen.queryByText('Open qTest sign-in browser')).toBeNull()
   expect(screen.queryByText('Check import access')).toBeNull()
+  expect(screen.queryByRole('textbox', { name: 'Application reference requirement URL (optional)' })).toBeNull()
 })
 
 function importViaApi() {
   fireEvent.click(screen.getByRole('checkbox'))
-  fireEvent.click(screen.getByRole('button', { name: 'Import via qTest API' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Upload to qTest' }))
 }
 
-it.each([42, null])('imports using the saved API session and destination %s after confirmation', async (moduleId) => {
+it.each([null, 232])('keeps qTest connection and review controls visible without a disclosure for project %s', (projectId) => {
+  const { container } = render(<DocumentDownload {...report} connectedProjectId={projectId}
+    connectionControls={<label>Connection token<input type="password" /></label>} />)
+  expect(container.querySelector('details')).toBeNull()
+  expect(container.querySelector('summary')).toBeNull()
+  expect(screen.queryByText('Change qTest connection or destination')).toBeNull()
+  expect(within(screen.getByRole('group', { name: 'qTest connection settings' })).getByLabelText('Connection token')).toBeVisible()
+  expect(within(screen.getByRole('region', { name: 'Review and upload requirements' }))
+    .getByRole('button', { name: 'Upload to qTest' })).toBeVisible()
+  expect(requirementsApi.uploadQtest).not.toHaveBeenCalled()
+})
+
+it('disables the visible connection controls while an upload is in progress', async () => {
+  let finish!: (value: Awaited<ReturnType<typeof requirementsApi.uploadQtest>>) => void
+  vi.mocked(requirementsApi.uploadQtest).mockReturnValue(new Promise((resolve) => { finish = resolve }))
+  render(<DocumentDownload {...report} connectionControls={<label>Connection token<input type="password" /></label>} />)
+  importViaApi()
+  expect(screen.getByLabelText('Connection token')).toBeDisabled()
+  await act(async () => finish({ success: true, message: 'Uploaded.', created: [], already_uploaded: [] }))
+  expect(screen.getByLabelText('Connection token')).toBeEnabled()
+})
+
+it.each([42, null])('imports using the saved API session and destination %s without a popup', async (moduleId) => {
   render(<DocumentDownload {...report} connectedModuleId={moduleId} />)
-  fireEvent.click(screen.getByRole('button', { name: 'Import via qTest API' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Upload to qTest' }))
   expect(requirementsApi.uploadQtest).not.toHaveBeenCalled()
   importViaApi()
   expect(await screen.findByRole('status')).toHaveTextContent('All 5 requirements are uploaded.')
-  expect(screen.getByRole('status')).toHaveTextContent('Created now: 5')
-  expect(screen.getByRole('status')).toHaveTextContent('Remaining: 0')
-  expect(screen.getByRole('status')).toHaveTextContent('REQ-1 → 25')
-  expect(requirementsApi.uploadQtest).toHaveBeenCalledExactlyOnceWith('task-1', 232, moduleId, undefined, true, false, true)
-  expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('approve mapping Status, Priority, Type, Application, and Testable'))
-  expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('stop before creating records'))
-  expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('Blank Priority values are left unassigned'))
-  expect(window.confirm).not.toHaveBeenCalledWith(expect.stringContaining('Name and Description only'))
-  expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('Observed values do not prove field writability or a complete schema'))
-  expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('Create 5 requirements in qTest project 232'))
-  expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining(moduleId === null ? 'Requirements root' : 'module 42'))
-  expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('will be preserved in Description'))
+  expect(screen.queryByRole('table')).toBeNull()
+  expect(screen.queryByText(/Created now:|Previously imported:|Remaining:/)).toBeNull()
+  expect(screen.getByRole('status')).not.toHaveTextContent('REQ-1')
+  expect(requirementsApi.uploadQtest).toHaveBeenCalledExactlyOnceWith('task-1', 232, moduleId, undefined, false, false, true, true)
+  expect(window.confirm).not.toHaveBeenCalled()
+  expect(screen.queryByRole('progressbar')).toBeNull()
   expect(requirementsApi.openQtestBrowser).not.toHaveBeenCalled()
   expect(requirementsApi.uploadQtestNative).not.toHaveBeenCalled()
-  expect(screen.getByRole('button', { name: 'Import via qTest API' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Upload to qTest' })).toBeDisabled()
 })
 
-it('does not call the API when creation confirmation is cancelled', () => {
+it('does not depend on browser confirmation to upload reviewed requirements', async () => {
   vi.mocked(window.confirm).mockReturnValue(false)
   render(<DocumentDownload {...report} />)
   importViaApi()
-  expect(requirementsApi.uploadQtest).not.toHaveBeenCalled()
-  expect(screen.queryByRole('status')).toBeNull()
+  expect(await screen.findByRole('status')).toHaveTextContent('All 5 requirements are uploaded.')
+  expect(requirementsApi.uploadQtest).toHaveBeenCalledOnce()
+  expect(window.confirm).not.toHaveBeenCalled()
 })
 
 it('prevents API imports without a qTest connection or requirements', () => {
   const { rerender } = render(<DocumentDownload {...report} connectedProjectId={null} />)
   expect(screen.getByRole('checkbox')).toBeDisabled()
-  expect(screen.getByRole('button', { name: 'Import via qTest API' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Upload to qTest' })).toBeDisabled()
   rerender(<DocumentDownload {...report} requirementCount={0} />)
   fireEvent.click(screen.getByRole('checkbox'))
-  expect(screen.getByRole('button', { name: 'Import via qTest API' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Upload to qTest' })).toBeDisabled()
   expect(requirementsApi.uploadQtest).not.toHaveBeenCalled()
 })
 
@@ -103,15 +121,43 @@ it('reports API permission errors without retrying or opening another import wor
   render(<DocumentDownload {...report} />)
   importViaApi()
   expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 403')
+  expect(screen.queryByRole('progressbar')).toBeNull()
   expect(screen.queryByRole('status')).toBeNull()
   expect(screen.queryByRole('button', { name: 'Prepare manual import' })).toBeNull()
-  expect(screen.getByRole('button', { name: 'Import via qTest API' })).toBeEnabled()
+  expect(screen.getByRole('button', { name: 'Upload to qTest' })).toBeEnabled()
   expect(requirementsApi.uploadQtest).toHaveBeenCalledOnce()
   expect(requirementsApi.prepareQtestBrowserImport).not.toHaveBeenCalled()
   expect(requirementsApi.openQtestBrowser).not.toHaveBeenCalled()
 })
 
-it('reports partial or uncertain API outcomes with their created IDs', async () => {
+it.each([true, false])('hides omitted-metadata notices and preserves relevant warnings when upload success is %s', async (success) => {
+  const fallback = 'Field settings were denied (HTTP 403). Saved mapped values are verified.'
+  const priority = 'Priority was unspecified for 1 requirement(s) and was not assigned.'
+  const metadata = 'TIP metadata was preserved in Description instead of separate qTest fields.'
+  const omitted = 'Unmapped or read-only TIP metadata was omitted from qTest and remains in the workbook: Evidence Status, Implementation Verified, Parent Requirement ID, Requirement Level, Review Required, Source Reference. qTest assigns its own system requirement IDs.'
+  vi.mocked(requirementsApi.uploadQtest).mockResolvedValue({
+    success, message: success ? 'All 1 requirements are uploaded.' : 'Upload stopped.',
+    created: [{ requirement_id: 'HLR-001', qtest_id: '25' }], already_uploaded: [],
+    total_requirements: success ? 1 : 2, remaining_requirements: success ? 0 : 1,
+    warnings: [fallback, priority, metadata, omitted],
+  })
+  render(<DocumentDownload {...report} />)
+  importViaApi()
+  const result = await screen.findByRole(success ? 'status' : 'alert')
+  expect(result).toHaveTextContent(success ? 'All 1 requirements are uploaded.' : 'Upload stopped.')
+  expect(screen.queryByRole('table')).toBeNull()
+  expect(screen.getByText(metadata)).toBeVisible()
+  expect(screen.queryByText(omitted)).not.toBeInTheDocument()
+  if (success) {
+    expect(screen.queryByText(fallback)).not.toBeInTheDocument()
+    expect(screen.queryByText(priority)).not.toBeInTheDocument()
+  } else {
+    expect(screen.getByText(fallback)).toBeVisible()
+    expect(screen.getByText(priority)).toBeVisible()
+  }
+})
+
+it('reports partial or uncertain uploads without displaying record IDs or counts', async () => {
   vi.mocked(requirementsApi.uploadQtest).mockResolvedValue({
     success: false, message: 'Connection failed; remaining outcome is uncertain.',
     created: [{ requirement_id: 'REQ-1', qtest_id: '25' }],
@@ -122,21 +168,26 @@ it('reports partial or uncertain API outcomes with their created IDs', async () 
   importViaApi()
   const result = await screen.findByRole('alert')
   expect(result).toHaveTextContent('outcome is uncertain')
-  expect(result).toHaveTextContent('Created now: 1')
-  expect(result).toHaveTextContent('Previously imported: 1')
-  expect(result).toHaveTextContent('Remaining: 3')
-  expect(result).toHaveTextContent('REQ-1 → 25')
+  expect(screen.queryByRole('table')).toBeNull()
+  expect(screen.queryByText(/Created now:|Previously imported:|Remaining:/)).toBeNull()
+  expect(result).not.toHaveTextContent('REQ-1')
+  expect(result).not.toHaveTextContent('REQ-2')
   expect(result).toHaveTextContent('Check qTest before retrying')
   expect(screen.queryByRole('status')).toBeNull()
   expect(requirementsApi.uploadQtest).toHaveBeenCalledOnce()
 })
 
-it('prevents duplicate clicks and review changes while an API import is pending', async () => {
+it('shows indeterminate progress and prevents duplicate clicks while an API import is pending', async () => {
   let finish!: (value: Awaited<ReturnType<typeof requirementsApi.uploadQtest>>) => void
   vi.mocked(requirementsApi.uploadQtest).mockReturnValue(new Promise((resolve) => { finish = resolve }))
   render(<DocumentDownload {...report} />)
   importViaApi()
-  const button = screen.getByRole('button', { name: 'Importing via API...' })
+  const button = screen.getByRole('button', { name: 'Uploading to qTest...' })
+  const progress = screen.getByRole('progressbar', { name: 'Uploading requirements to qTest' })
+  expect(progress).toBeVisible()
+  expect(progress).not.toHaveAttribute('aria-valuenow')
+  expect(progress).toHaveAttribute('aria-valuetext', 'Upload in progress')
+  expect(window.confirm).not.toHaveBeenCalled()
   expect(button).toBeDisabled()
   expect(screen.getByRole('checkbox')).toBeDisabled()
   fireEvent.click(button)
@@ -144,6 +195,7 @@ it('prevents duplicate clicks and review changes while an API import is pending'
   expect(requirementsApi.prepareQtestBrowserImport).not.toHaveBeenCalled()
   await act(async () => finish({ success: false, message: 'Stopped.', created: [], already_uploaded: [] }))
   expect(screen.getByRole('alert')).toHaveTextContent('Stopped.')
+  expect(screen.queryByRole('progressbar')).toBeNull()
 })
 
 it.each([
@@ -154,10 +206,11 @@ it.each([
   const { rerender } = render(<DocumentDownload {...report} />)
   importViaApi()
   rerender(<DocumentDownload {...report} {...changed} />)
+  expect(screen.queryByRole('progressbar')).toBeNull()
   await act(async () => finish({ success: true, message: 'Old report uploaded.', created: [], already_uploaded: [] }))
   expect(screen.queryByText('Old report uploaded.')).toBeNull()
   expect(screen.getByRole('checkbox')).not.toBeChecked()
-  expect(screen.getByRole('button', { name: 'Import via qTest API' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Upload to qTest' })).toBeDisabled()
 })
 
 it('shows metadata-preservation notices returned by the API', async () => {
@@ -173,7 +226,9 @@ it('shows metadata-preservation notices returned by the API', async () => {
 it('keeps all generated artifact links and the saved destination', () => {
   const { container } = render(<DocumentDownload {...report} />)
   expect(screen.getByText('5 requirements in the generated report')).toBeVisible()
-  expect(screen.getByText(/Project 232 \/ Requirements \/ Module 42/)).toBeVisible()
+  const review = screen.getByRole('region', { name: 'Review and upload requirements' })
+  expect(within(review).getByText('232')).toBeVisible()
+  expect(within(review).getByText('Module 42')).toBeVisible()
   expect(screen.getByRole('link', { name: 'Download all artifacts (ZIP)' })).toHaveAttribute('href', '/api/v1/tasks/task-1/artifacts.zip')
   expect(screen.getByRole('link', { name: 'Final requirements DOCX' })).toHaveAttribute('href', '/api/v1/tasks/task-1/document')
   expect(screen.getByRole('link', { name: 'Canonical requirements JSON' })).toHaveAttribute('href', '/api/v1/tasks/task-1/analysis')

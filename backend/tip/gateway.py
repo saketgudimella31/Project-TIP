@@ -18,8 +18,9 @@ import httpx
 from pydantic import ValidationError
 
 from .config import Settings
-from .models import AnalysisResult, Artifact, CodeInventory, DocumentInformation, InputContext, SupportingInventory
+from .models import AnalysisResult, AnalysisScope, Artifact, CodeInventory, DocumentInformation, EvidenceStatus, InputContext, SupportingInventory
 from .validation import validate_result
+from .prompts.requirement_generation import PROMPT_VERSION, SYSTEM_INSTRUCTION
 
 logger = logging.getLogger(__name__)
 PROMPTS = Path(__file__).with_name("prompts")
@@ -30,6 +31,17 @@ QUOTA_EXHAUSTED_CODES = frozenset({
     "quota_exceeded",
     "quota_exhausted",
 })
+OUTPUT_CONTRACT = (
+    "Include analysisScope with every required schema field and the supplied analysisMode. "
+    "Use analysisScope.analyzedSupportingArtifacts exactly. "
+    "Include assumptions (use [] only when there are none). "
+    "Every sourceEvidence item needs a nonempty evidenceDescription explaining a fact "
+    "supported by its cited input. Do not invent evidence or copy input artifact objects. "
+    "lineOffset is input-only: never copy it into sourceEvidence. "
+    "Use lineStart and lineEnd for original 1-based evidence lines, applying the input offset "
+    "exactly once. Do not guess missing locations. No extra output fields are allowed. "
+    "Only parents have childRequirements. "
+)
 
 
 def check_token_budget(request: dict, settings: Settings) -> int:
@@ -39,7 +51,7 @@ def check_token_budget(request: dict, settings: Settings) -> int:
     )
     budget = settings.model_input_token_budget
     if settings.model_context_token_limit is not None:
-        budget = min(budget, settings.model_context_token_limit - request["max_tokens"])
+        budget = min(budget, settings.model_context_token_limit - request[settings.gateway_output_token_parameter])
     if tokens > budget:
         raise ValueError(
             "Model input exceeds the configured context limit: "
@@ -245,9 +257,16 @@ def model_body(target: str, context: InputContext, artifacts: list[Artifact],
     if prompt_issue:
         raise ValueError(prompt_issue)
     system_prompt = (PROMPTS / "system.txt").read_text(encoding="utf-8")
+    system_prompt += f"\n\nRequirement quality ({PROMPT_VERSION}):\n{SYSTEM_INSTRUCTION}"
+    response_schema = AnalysisResult.model_json_schema()
+    for definition in [response_schema, *response_schema.get("$defs", {}).values()]:
+        definition.pop("title", None)
+        for field in definition.get("properties", {}).values():
+            field.pop("title", None)
     system_prompt += "\n\nAnalysisResult JSON schema:\n" + json.dumps(
-        AnalysisResult.model_json_schema(), ensure_ascii=False,
+        response_schema, ensure_ascii=False, separators=(",", ":"),
     )
+    system_prompt += "\n\nOutput checklist: " + OUTPUT_CONTRACT
     if len(content) + len(system_prompt) > settings.max_model_characters:
         raise ValueError(
             "Model input exceeds the configured context limit for this batch; reduce the "
@@ -257,7 +276,7 @@ def model_body(target: str, context: InputContext, artifacts: list[Artifact],
     request = {
         "model": settings.gateway_model,
         **settings.generation_parameters(),
-        "max_tokens": settings.model_output_token_reserve,
+        settings.gateway_output_token_parameter: settings.model_output_token_reserve,
         "response_format": {"type": "json_object"},
         "stream": False,
         "messages": [],
@@ -297,10 +316,119 @@ CLASS_COVERAGE_WARNING = (
 )
 
 
+def _normalize_model_field_placement(result: dict, artifacts: list[Artifact]) -> None:
+    repairs = set()
+
+    def clean_evidence(container):
+        if isinstance(container, list):
+            for item in container:
+                clean_evidence(item)
+        elif isinstance(container, dict):
+            evidence_items = container.get("sourceEvidence")
+            if isinstance(evidence_items, list):
+                for evidence in evidence_items:
+                    if not isinstance(evidence, dict) or type(evidence.get("lineOffset")) is not int:
+                        continue
+                    offsets = {
+                        artifact.lineOffset for artifact in artifacts
+                        if artifact.sourceType == evidence.get("sourceType")
+                        and artifact.sourceName == evidence.get("sourceName")
+                        and all(evidence.get(field) is None or evidence[field] == getattr(artifact, field)
+                                for field in ("filePath", "externalId", "worksheet", "row"))
+                    }
+                    if offsets == {evidence["lineOffset"]}:
+                        del evidence["lineOffset"]
+                        repairs.add("input-only evidence lineOffset")
+            for value in container.values():
+                clean_evidence(value)
+
+    requirements = []
+    for field in ("highLevelRequirements", "nonFunctionalRequirements", "requirementsToDesignTraceability",
+                  "classCoverage", "umlDiagrams"):
+        clean_evidence(result.get(field))
+        if field in {"highLevelRequirements", "nonFunctionalRequirements"} and isinstance(result.get(field), list):
+            requirements.extend(item for item in result[field] if isinstance(item, dict))
+    traces = result.get("requirementsToDesignTraceability")
+    for requirement in requirements:
+        children = requirement.get("childRequirements")
+        if isinstance(children, list):
+            for child in children:
+                if isinstance(child, dict) and child.get("childRequirements") == []:
+                    del child["childRequirements"]
+                    repairs.add("empty leaf childRequirements")
+        status = requirement.get("validationStatus")
+        if status in get_args(EvidenceStatus) and requirement.get("evidenceStatus", status) == status:
+            requirement["evidenceStatus"] = requirement.pop("validationStatus")
+            repairs.add("requirement validationStatus alias")
+        misplaced = {
+            field: requirement[field] for field in ("relevantGeneratedDiagrams", "relevantDesignElements")
+            if field in requirement and isinstance(requirement[field], list)
+            and all(isinstance(value, str) for value in requirement[field])
+        }
+        identifier = requirement.get("id")
+        if not misplaced or not isinstance(traces, list) or not isinstance(identifier, str):
+            continue
+        if sum(item.get("id") == identifier for item in requirements) != 1:
+            continue
+        matches = [trace for trace in traces if isinstance(trace, dict) and trace.get("requirementId") == identifier]
+        if not matches and all(field in requirement for field in (
+            "requirement", "requirementOrigin", "sourceEvidence", "implementationEvidenceStatus", "evidenceStatus",
+        )):
+            trace = {
+                "requirementId": identifier, "requirementSummary": requirement["requirement"],
+                "requirementOrigin": deepcopy(requirement["requirementOrigin"]),
+                "sourceEvidence": deepcopy(requirement["sourceEvidence"]),
+                "implementationEvidenceStatus": requirement["implementationEvidenceStatus"],
+                "validationStatus": requirement["evidenceStatus"],
+                "relevantGeneratedDiagrams": [], "relevantDesignElements": [],
+                **deepcopy(misplaced),
+            }
+            traces.append(trace)
+            matches = [trace]
+        if len(matches) != 1:
+            continue
+        trace = matches[0]
+        for field, value in misplaced.items():
+            if field not in trace or trace[field] == value:
+                trace[field] = requirement.pop(field)
+                repairs.add(f"traceability {field}")
+    if repairs:
+        warning = (
+            "TIP normalized model field placement: " + ", ".join(sorted(repairs))
+            + ". No requirement claims or evidence descriptions were added; citations still require validation."
+        )
+        if isinstance(result.get("warnings"), list) and warning not in result["warnings"]:
+            result["warnings"].append(warning)
+        logger.warning(warning)
+
+
 def normalize_model_result(
     result: dict, *, target: str, context: InputContext, artifacts: list[Artifact],
 ) -> dict:
     result = deepcopy(result)
+    _normalize_model_field_placement(result, artifacts)
+    if "analysisScope" not in result:
+        warning = (
+            "TIP reconstructed batch scope from supplied input metadata because the model omitted analysisScope. "
+            "Model-reported exclusions and scope limitations are unavailable for this batch. "
+            "This does not establish full-file or repository coverage."
+        )
+        result["analysisScope"] = AnalysisScope(
+            analysisMode=context.analysisMode,
+            scopeDescription=(
+                "Supplied batch only; source content may be partial. "
+                "Final coverage counts are calculated during backend aggregation."
+            ),
+            includedFiles=list(dict.fromkeys(
+                artifact.filePath for artifact in artifacts
+                if artifact.sourceType == "CODE" and artifact.filePath
+            )),
+            excludedFiles=[], unsupportedFiles=[], unreadableFiles=[], limitations=[warning],
+        ).model_dump()
+        for field in ("warnings", "limitations"):
+            if isinstance(result.get(field), list) and warning not in result[field]:
+                result[field].append(warning)
+        logger.warning(warning)
     overview = result.get("applicationOverview")
     if "executiveSummary" not in result and isinstance(overview, dict):
         purpose = overview.get("purpose")
@@ -350,16 +478,10 @@ def normalize_model_result(
     analysis_scope = result.get("analysisScope")
 
     if isinstance(analysis_scope, dict):
-        incorrect_name = "analyzedSupportingartifacts"
         correct_name = "analyzedSupportingArtifacts"
-
-        if (
-            incorrect_name in analysis_scope
-            and correct_name not in analysis_scope
-        ):
-            analysis_scope[correct_name] = analysis_scope.pop(
-                incorrect_name
-            )
+        for incorrect_name in ("analyzedSupportingartifacts", "analyzedsupportingartifacts"):
+            if incorrect_name in analysis_scope and correct_name not in analysis_scope:
+                analysis_scope[correct_name] = analysis_scope.pop(incorrect_name)
 
     coverage = result.get("classCoverage")
     repaired = False
@@ -461,7 +583,8 @@ class Gateway:
             "Copy provenance from Evidence_Source_Manifest, including exact worksheet names "
             "and original 1-based row numbers; use null for metadata absent from an artifact. "
             "Do not cite other batches. Keep Input_Context unchanged. If behavior lacks evidence, "
-            "disclose that rather than inventing a citation. Validation error: "
+            "disclose that rather than inventing a citation. "
+            + OUTPUT_CONTRACT + "Validation error: "
             + details[:2000] + "\n"
         )
         previous_json = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
@@ -593,10 +716,9 @@ class Gateway:
                 "select a smaller source scope"
             )
 
-        body = json.dumps(
-            {
+        request = {
                 "model": self.settings.gateway_model,
-                "max_tokens": output_cap,
+                self.settings.gateway_output_token_parameter: output_cap,
                  **self.settings.generation_parameters(),
                 "stream": False,
                 "response_format": {
@@ -612,7 +734,10 @@ class Gateway:
                         "content": content,
                     },
                 ],
-            },
+            }
+        check_token_budget(request, self.settings)
+        body = json.dumps(
+            request,
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode()

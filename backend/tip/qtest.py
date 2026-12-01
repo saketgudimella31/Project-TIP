@@ -1,11 +1,12 @@
 """Publish validated requirements to a configured qTest server."""
 
+import hashlib
 import html
 import io
 import json
 import re
 import sqlite3
-from urllib.parse import parse_qs, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 from zipfile import BadZipFile
 
 import httpx
@@ -197,9 +198,109 @@ def check_import_access(base_url: str, project_id: int, token: str, *, audit=Non
             "message": message + " No import was attempted."}
 
 
+def _field_allowed_values(field, server, project_id, read_array):
+    label = field["label"]
+    if "allowed_values" in field:
+        values = field["allowed_values"]
+        if not isinstance(values, list) or any(not isinstance(item, dict) for item in values):
+            raise QTestError(f"qTest {label} field returned invalid allowed_values.")
+        return values
+    links = field.get("links", [])
+    value_links = [link.get("href") for link in links
+                   if isinstance(link, dict) and link.get("rel") == "allowed-values"] if isinstance(links, list) else []
+    if len(value_links) != 1 or not isinstance(value_links[0], str) or not value_links[0].strip():
+        raise QTestError(f"qTest {label} field has no inline allowed_values or unique allowed-values link.")
+    try:
+        base = urlsplit(server)
+        linked = urlsplit(urljoin(server + "/", value_links[0]))
+        query = parse_qs(linked.query, keep_blank_values=True, strict_parsing=True)
+        path_pattern = re.escape(base.path.rstrip("/")) + (
+            rf"/api/v3/(?:fields/requirements|projects/{project_id}/settings/requirements/fields)"
+            r"/[1-9][0-9]*/allowed-values"
+        )
+        valid_link = (
+            linked.scheme == base.scheme and linked.hostname == base.hostname
+            and (linked.port or (443 if linked.scheme == "https" else 80))
+            == (base.port or (443 if base.scheme == "https" else 80))
+            and linked.username is None and linked.password is None and not linked.fragment
+            and re.fullmatch(path_pattern, linked.path)
+            and set(query).issubset({"page", "pageSize"})
+            and all(len(values) == 1 and re.fullmatch(r"[1-9][0-9]*", values[0]) for values in query.values())
+        )
+    except ValueError:
+        valid_link = False
+    if not valid_link:
+        raise QTestError(f"qTest returned an unsafe or unsupported {label} allowed-values link.")
+    values_path = linked.path[len(base.path.rstrip("/")):]
+    values = []
+    seen_pages = set()
+    page = 1
+    while True:
+        batch = read_array(values_path, {"page": page, "pageSize": 100})
+        fingerprint = hashlib.sha256(json.dumps(batch, sort_keys=True).encode()).hexdigest()
+        if batch and fingerprint in seen_pages:
+            raise QTestError(f"qTest repeated an {label.lower()} page; the complete list could not be loaded.")
+        seen_pages.add(fingerprint)
+        values.extend(batch)
+        if len(batch) < 100:
+            return values
+        page += 1
+
+
+def list_qtest_applications(base_url: str, project_id: int, token: str, *, audit=None) -> dict:
+    if not base_url:
+        raise QTestError("Configure TIP_QTEST_BASE_URL on the backend first.")
+    server = _server_key(base_url)
+    with httpx.Client(
+        timeout=30, follow_redirects=False,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+    ) as client:
+        def read_array(path, params=None):
+            try:
+                response = qtest_request(
+                    client, "GET", f"{server}{path}", params=params, audit=audit,
+                    operation="application_lookup", project_id=project_id,
+                )
+            except httpx.RequestError as error:
+                raise QTestError("Could not reach qTest to load application names.") from error
+            if response.status_code != 200:
+                raise QTestError(f"qTest application lookup returned HTTP {response.status_code} at {path}.")
+            try:
+                data = response.json()
+            except ValueError as error:
+                raise QTestError("qTest application lookup returned invalid JSON.") from error
+            if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
+                raise QTestError("qTest application lookup returned an invalid list.")
+            return data
+
+        fields = read_array(f"/api/v3/projects/{project_id}/settings/requirements/fields")
+        matches = [field for field in fields
+                   if field.get("is_active") is True and isinstance(field.get("label"), str)
+                   and field["label"].strip().casefold() == "application"]
+        if len(matches) != 1 or type(matches[0].get("id")) is not int or matches[0]["id"] <= 0:
+            raise QTestError("qTest must provide one active Application requirement field for this project.")
+        field_id = matches[0]["id"]
+        applications = {}
+        for item in _field_allowed_values(matches[0], server, project_id, read_array):
+            label = item.get("label")
+            if item.get("is_active") is not True or not isinstance(label, str) or not label.strip():
+                continue
+            value = item.get("value")
+            if type(value) not in (int, str) or not str(value).strip():
+                raise QTestError("An active qTest application has no valid option value.")
+            key = label.strip().casefold()
+            entry = {"label": label, "value": str(value)}
+            if key not in applications:
+                applications[key] = entry
+            elif applications[key]["value"] != entry["value"]:
+                applications[key]["value"] = None
+    return {"project_id": project_id, "field_id": field_id,
+            "applications": sorted(applications.values(), key=lambda item: item["label"].casefold())}
+
+
 def _properties(
     fields: list, requirement: dict, *, preserve_unmapped: bool = False,
-    preserved_fields: set[str] | None = None,
+    preserved_fields: set[str] | None = None, omit_unmapped: bool = False,
 ) -> list:
     labels = {
         "description": _plain_description(requirement),
@@ -222,7 +323,7 @@ def _properties(
         if label in by_label:
             raise QTestError("qTest returned ambiguous field labels; no requirements were uploaded.")
         by_label[label] = field
-    if preserve_unmapped:
+    if preserve_unmapped or omit_unmapped:
         metadata_labels = {
             label.strip().casefold(): label
             for label in requirement.get("qtest_metadata_labels", [])
@@ -234,7 +335,7 @@ def _properties(
                 field is None or field.get("read_only") or field.get("is_read_only")
             ):
                 preserved[original_label] = labels.pop(label)
-        if preserved:
+        if preserved and not omit_unmapped:
             description_field = by_label.get(description_label)
             if (not description_field or not labels.get(description_label)
                     or description_field.get("read_only") or description_field.get("is_read_only")):
@@ -245,8 +346,8 @@ def _properties(
             labels[description_label] += "\n\nTIP metadata\n" + "\n".join(
                 f"{label}: {value}" for label, value in preserved.items()
             )
-            if preserved_fields is not None:
-                preserved_fields.update(preserved)
+        if preserved_fields is not None:
+            preserved_fields.update(preserved)
     if description_label in labels:
         labels[description_label] = html.escape(labels[description_label]).replace("\n", "<br/>")
     if "qtest_fields" in requirement:
@@ -277,16 +378,30 @@ def _properties(
             continue
         if type(field.get("id")) is not int:
             raise QTestError(f"qTest field {field['label']} has no valid ID.")
-        allowed = field.get("allowed_values") or []
+        allowed = field.get("allowed_values", [])
+        if allowed is None:
+            allowed = []
+        if not isinstance(allowed, list) or any(not isinstance(item, dict) for item in allowed):
+            raise QTestError(f"qTest field {field['label']} returned invalid allowed_values.")
         if allowed:
             matches = [
                 item for item in allowed
-                if isinstance(item, dict) and item.get("is_active") is not False
-                and str(item.get("label", "")).casefold() == value.casefold()
+                if (item.get("is_active") is True if label == "application" else item.get("is_active") is not False)
+                and isinstance(item.get("label"), str)
+                and item["label"].strip().casefold() == value.strip().casefold()
             ]
-            if len(matches) != 1 or matches[0].get("value") is None:
+            if (len(matches) != 1 or type(matches[0].get("value")) not in (int, str)
+                    or not str(matches[0]["value"]).strip()):
                 raise QTestError(f"qTest field {field['label']} does not allow {value!r}.")
-            value = str(matches[0]["value"])
+            option_value = matches[0]["value"]
+            if field.get("multiple") is True:
+                if field.get("attribute_type") == "ArrayNumber":
+                    if not re.fullmatch(r"-?[0-9]+", str(option_value)):
+                        raise QTestError(f"qTest field {field['label']} returned an invalid numeric option code.")
+                    option_value = int(option_value)
+                value = json.dumps([option_value], separators=(",", ":"))
+            else:
+                value = str(option_value)
         elif field.get("constrained") or label in {"status", "type", "priority"}:
             raise QTestError(f"qTest field {field['label']} has no available allowed values.")
         properties.append({"field_id": field["id"], "field_value": value})
@@ -419,7 +534,7 @@ def resolve_qtest_module(base_url: str, project_id: int, token: str, reference: 
                 "source_id": source_id, "source_type": reference_type}
 
 
-def _observed_core_properties(records: list, requirements: list[dict]) -> list[list[dict]]:
+def _observed_core_properties(records: list, requirements: list[dict], *, omit_unmapped=False) -> list[list[dict]]:
     workbook_values = []
     for requirement in requirements:
         workbook = requirement.get("qtest_fields")
@@ -474,7 +589,9 @@ def _observed_core_properties(records: list, requirements: list[dict]) -> list[l
         raise QTestError("qTest returned conflicting field IDs; no requirements were uploaded.")
     prepared = []
     for requirement, values in zip(requirements, workbook_values):
-        properties = _project_default_properties(requirement, field_ids["description"], use_defaults=False)
+        properties = _project_default_properties(
+            requirement, field_ids["description"], use_defaults=False, omit_unmapped=omit_unmapped,
+        )
         for name in ("status", "priority", "type", "application", "testable"):
             expected = values.get(name, "").strip()
             if name == "priority" and not expected:
@@ -496,9 +613,11 @@ def _observed_core_properties(records: list, requirements: list[dict]) -> list[l
     return prepared
 
 
-def _discover_core_properties(client, endpoint, project_id, task_id, audit, requirements):
+def _discover_core_properties(client, endpoint, project_id, task_id, audit, requirements, *, omit_unmapped=False):
     records = []
-    for page in range(1, 6):
+    page = 1
+    seen_pages: set[bytes] = set()
+    while True:
         try:
             response = qtest_request(
                 client, "GET", f"{endpoint}/requirements", audit=audit,
@@ -516,10 +635,16 @@ def _discover_core_properties(client, endpoint, project_id, task_id, audit, requ
             raise QTestError("qTest returned invalid field-value discovery data; no requirements were uploaded.") from None
         if not isinstance(batch, list) or len(batch) > 100:
             raise QTestError("qTest returned invalid field-value discovery data; no requirements were uploaded.")
+        if batch:
+            fingerprint = hashlib.sha256(json.dumps(batch, sort_keys=True).encode("utf-8")).digest()
+            if fingerprint in seen_pages:
+                raise QTestError("qTest repeated a requirement discovery page; the complete scan could not be verified. No requirements were uploaded.")
+            seen_pages.add(fingerprint)
         records.extend(batch)
         if len(batch) < 100:
             break
-    return _observed_core_properties(records, requirements)
+        page += 1
+    return _observed_core_properties(records, requirements, omit_unmapped=omit_unmapped)
 
 
 def _discover_description_field(client, endpoint, project_id, task_id, audit):
@@ -559,15 +684,16 @@ def _discover_description_field(client, endpoint, project_id, task_id, audit):
     return identifiers.pop()
 
 
-def _project_default_properties(requirement, description_id, *, use_defaults=True):
+def _project_default_properties(requirement, description_id, *, use_defaults=True, omit_unmapped=False):
     values = requirement.get("qtest_fields")
     description_label = requirement.get("qtest_description_label")
     if not isinstance(values, dict) or not isinstance(description_label, str):
         raise QTestError("Project-default import requires the validated generated workbook; no requirements were uploaded.")
     description = values.get(description_label, "")
-    details = [f"{label}: {value}" for label, value in values.items() if label != description_label]
-    heading = "TIP source workbook values (qTest field defaults apply)" if use_defaults else "TIP source workbook values"
-    description += "\n\n" + heading + "\n" + "\n".join(details)
+    if not omit_unmapped:
+        details = [f"{label}: {value}" for label, value in values.items() if label != description_label]
+        heading = "TIP source workbook values (qTest field defaults apply)" if use_defaults else "TIP source workbook values"
+        description += "\n\n" + heading + "\n" + "\n".join(details)
     return [{"field_id": description_id, "field_value": html.escape(description).replace("\n", "<br/>")}]
 
 
@@ -575,15 +701,20 @@ def upload_requirements(
     store: Store, base_url: str, task_id: str, project_id: int,
     token: str, requirements: list[dict], module_id: int | None,
     *, field_mapping: dict | None = None, preserve_unmapped: bool = False,
-    allow_project_defaults: bool = False, allow_observed_fields: bool = False, audit=None,
+    allow_project_defaults: bool = False, allow_observed_fields: bool = False,
+    omit_unmapped: bool = False, audit=None,
 ) -> dict:
     if type(preserve_unmapped) is not bool:
         raise QTestError("Preserving TIP metadata must be explicitly enabled.")
-    if type(allow_project_defaults) is not bool or (allow_project_defaults and not preserve_unmapped):
-        raise QTestError("Using qTest defaults requires explicit approval to preserve workbook values in Description.")
-    if (type(allow_observed_fields) is not bool or (allow_observed_fields and not preserve_unmapped)
+    if type(omit_unmapped) is not bool or (omit_unmapped and preserve_unmapped):
+        raise QTestError("Choose either preservation or omission of unmapped metadata, not both.")
+    if omit_unmapped and any(not isinstance(item.get("qtest_fields"), dict) for item in requirements):
+        raise QTestError("Omitting unmapped metadata requires a validated workbook.")
+    if type(allow_project_defaults) is not bool or (allow_project_defaults and not (preserve_unmapped or omit_unmapped)):
+        raise QTestError("Using qTest defaults requires explicit approval to preserve or omit unmapped workbook values.")
+    if (type(allow_observed_fields) is not bool or (allow_observed_fields and not (preserve_unmapped or omit_unmapped))
             or (allow_observed_fields and allow_project_defaults)):
-        raise QTestError("Observed-field import requires explicit metadata preservation and cannot use the Name/Description-only fallback.")
+        raise QTestError("Observed-field import requires explicit metadata preservation or omission and cannot use the Name/Description-only fallback.")
     if not base_url:
         raise QTestError("Configure TIP_QTEST_BASE_URL on the backend before uploading.")
     server = _server_key(base_url)
@@ -614,7 +745,9 @@ def upload_requirements(
             if fields_response.status_code == 403 and allow_observed_fields:
                 if module_id is not None:
                     _validate_import_module(client, endpoint, project_id, module_id, task_id, audit)
-                observed_properties = _discover_core_properties(client, endpoint, project_id, task_id, audit, requirements)
+                observed_properties = _discover_core_properties(
+                    client, endpoint, project_id, task_id, audit, requirements, omit_unmapped=omit_unmapped,
+                )
                 description_id = observed_properties[0][0]["field_id"]
                 fields = []
             elif fields_response.status_code == 403 and allow_project_defaults:
@@ -642,27 +775,74 @@ def upload_requirements(
                     raise QTestError("qTest returned invalid field settings; no requirements were uploaded.") from error
         if not isinstance(fields, list):
             raise QTestError("qTest returned invalid field settings; no requirements were uploaded.")
+
+        def read_values(path, params):
+            try:
+                response = qtest_request(
+                    client, "GET", f"{server}{path}", params=params, audit=audit,
+                    operation="allowed_values_lookup", project_id=project_id, task_id=task_id,
+                )
+            except httpx.RequestError as error:
+                raise QTestError("Could not reach qTest allowed values; no requirements were uploaded.") from error
+            if response.status_code != 200:
+                raise QTestError(f"qTest allowed-values lookup returned HTTP {response.status_code} at {path}; no requirements were uploaded.")
+            try:
+                values = response.json()
+            except ValueError as error:
+                raise QTestError("qTest returned invalid allowed-values JSON; no requirements were uploaded.") from error
+            if not isinstance(values, list) or any(not isinstance(value, dict) for value in values):
+                raise QTestError("qTest returned an invalid allowed-values list; no requirements were uploaded.")
+            return values
+
+        populated_labels = set()
+        for item in requirements:
+            if "qtest_fields" in item:
+                populated_labels.update(label.strip().casefold() for label, value in item["qtest_fields"].items() if value)
+            else:
+                populated_labels.update({"description", "status", "type"})
+                if item.get("priority"):
+                    populated_labels.add("priority")
+        resolved_fields = []
+        for field in fields:
+            if (isinstance(field, dict) and isinstance(field.get("label"), str)
+                    and field["label"].strip().casefold() in populated_labels
+                    and field.get("is_active") is not False
+                    and not (field.get("read_only") or field.get("is_read_only"))
+                    and isinstance(field.get("links"), list)
+                    and any(isinstance(link, dict) and link.get("rel") == "allowed-values" for link in field["links"])):
+                field = {**field, "allowed_values": _field_allowed_values(field, server, project_id, read_values),
+                         "constrained": True}
+            resolved_fields.append(field)
+        fields = resolved_fields
         preserved_fields: set[str] = set()
         try:
-            prepared = [
-                (item, {"name": item["name"], "properties": observed_properties[index] if observed_properties is not None else _project_default_properties(item, description_id)
-                    if description_id is not None else _properties(
-                    fields, item, preserve_unmapped=preserve_unmapped, preserved_fields=preserved_fields,
-                )})
-                for index, item in enumerate(requirements)
-            ]
+            prepared = []
+            for index, item in enumerate(requirements):
+                if observed_properties is not None:
+                    properties = observed_properties[index]
+                elif description_id is not None:
+                    properties = _project_default_properties(item, description_id, omit_unmapped=omit_unmapped)
+                else:
+                    properties = _properties(
+                        fields, item, preserve_unmapped=preserve_unmapped, preserved_fields=preserved_fields,
+                        omit_unmapped=omit_unmapped,
+                    )
+                prepared.append((item, {"name": item["name"], "properties": properties}))
         except ValueError as error:
             raise QTestError(str(error)) from error
         notices = {"warnings": [
-            "TIP metadata was preserved in Description instead of separate qTest fields: "
+            ("Unmapped or read-only TIP metadata was omitted from qTest and remains in the workbook: "
+             if omit_unmapped else "TIP metadata was preserved in Description instead of separate qTest fields: ")
             + ", ".join(sorted(preserved_fields)) + ". qTest assigns its own system requirement IDs."
         ]} if preserved_fields else {}
         if observed_properties is not None:
             notices = {"warnings": [
                 "Field settings were denied (HTTP 403). Name, Description, Status, Priority, Type, Application, "
                 "and Testable are mapped when populated using exact field IDs and option values observed in existing project "
-                "requirements. Other populated workbook values, including optional Sprint and Project Details, "
-                "are preserved in Description. Observed values do not prove a complete writable schema; "
+                     "requirements. "
+                     + ("Description contains only the Excel Description cell. Other unmapped values remain in the workbook, not in qTest. "
+                         if omit_unmapped else "Other populated workbook values, including optional Sprint and Project Details, are preserved in Description. ")
+                     + "Observed values do not prove a complete writable schema; "
                 "additional server-required fields can still reject creation. Saved mapped values are verified."
             ]}
             unspecified_priorities = sum(
@@ -678,8 +858,9 @@ def upload_requirements(
         elif description_id is not None:
             notices = {"warnings": [
                 "Field settings were denied (HTTP 403). This import sets Name and Description only. "
-                "Every other populated workbook value is preserved in Description, not assigned to its "
-                "separate qTest field. qTest applies its own defaults, including Status; review the created records."
+                     + ("Description contains only the Excel Description cell; other workbook values are not uploaded. "
+                         if omit_unmapped else "Every other populated workbook value is preserved in Description, not assigned to its separate qTest field. ")
+                     + "qTest applies its own defaults, including Status; review the created records."
             ]}
         created = []
         skipped = []

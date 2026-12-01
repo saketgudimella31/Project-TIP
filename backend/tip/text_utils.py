@@ -3,12 +3,12 @@ from html.parser import HTMLParser
 
 
 class _TextExtractor(HTMLParser):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.parts = []
+        self.parts: list[str] = []
         self.ignored_depth = 0
 
-    def handle_starttag(self, tag, attrs):
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag.lower() in {"script", "style"}:
             self.ignored_depth += 1
         elif not self.ignored_depth and tag.lower() in {
@@ -16,7 +16,7 @@ class _TextExtractor(HTMLParser):
         }:
             self.parts.append("\n")
 
-    def handle_endtag(self, tag):
+    def handle_endtag(self, tag: str) -> None:
         if tag.lower() in {"script", "style"} and self.ignored_depth:
             self.ignored_depth -= 1
         elif not self.ignored_depth and tag.lower() in {
@@ -24,7 +24,7 @@ class _TextExtractor(HTMLParser):
         }:
             self.parts.append("\n")
 
-    def handle_data(self, data):
+    def handle_data(self, data: str) -> None:
         if not self.ignored_depth:
             self.parts.append(data)
 

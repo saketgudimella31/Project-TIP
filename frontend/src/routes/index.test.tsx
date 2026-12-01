@@ -45,11 +45,25 @@ async function dashboard(status = disconnected, initialPath = '/', pending?: Pro
   return { client, router, protectedPage }
 }
 
+it.each([false, true])('orders Requirements second and Tasks third when gateway connected is %s', async (connected) => {
+  await dashboard({ ...disconnected, gateway_connected: connected })
+  const navigation = screen.getByRole('navigation', { name: 'Main navigation' })
+  expect(Array.from(navigation.querySelectorAll('a, button')).map((item) => item.textContent?.trim())).toEqual([
+    'Dashboard', 'Requirements', 'Tasks', 'Metrics',
+  ])
+})
+
+it.each(['/', '/repositories', '/tasks', '/metrics', '/requirements'])('uses a consistent full-width shell for %s', async (path) => {
+  await dashboard({ ...disconnected, gateway_connected: true }, path)
+  expect(screen.getByRole('main')).toHaveClass('w-full', 'max-w-none')
+  expect(screen.getByRole('navigation', { name: 'Main navigation' }).firstElementChild).toHaveClass('w-full', 'max-w-none')
+})
+
 it('locks every other navigation tab before gateway verification', async () => {
   await dashboard()
   const navigation = within(screen.getByRole('navigation', { name: 'Main navigation' }))
   expect(navigation.getByRole('link', { name: 'Dashboard' })).toHaveAttribute('href', '/')
-  for (const name of ['Tasks', 'Repositories', 'Metrics']) {
+  for (const name of ['Tasks', 'Requirements', 'Metrics']) {
     expect(navigation.getByRole('button', { name })).toBeDisabled()
     expect(navigation.queryByRole('link', { name })).toBeNull()
   }
@@ -79,7 +93,7 @@ it('unlocks navigation when gateway verification succeeds without requiring qTes
   const { client } = await dashboard()
   vi.mocked(requirementsApi.connections).mockResolvedValue({ ...disconnected, gateway_connected: true })
   await act(async () => client.setQueryData(['connections'], { ...disconnected, gateway_connected: true }))
-  for (const name of ['Tasks', 'Repositories', 'Metrics']) {
+  for (const name of ['Tasks', 'Requirements', 'Metrics']) {
     expect(await screen.findByRole('link', { name })).toBeVisible()
   }
 })
@@ -110,6 +124,35 @@ it('omits system health and shortcut cards while keeping connections and the wiz
   expect(screen.queryByText(/AI gateway endpoint:/)).toBeNull()
   expect(screen.getByRole('form', { name: 'AI Gateway connection' })).toBeVisible()
   expect(screen.getByRole('button', { name: 'Open requirements wizard' })).toBeDisabled()
+})
+
+it('uses an open connection section without a decorative dashboard banner', async () => {
+  await dashboard()
+  const section = screen.getByRole('region', { name: 'Workspace connections' })
+  expect(within(section).getByRole('form', { name: 'AI Gateway connection' })).toBeVisible()
+  expect(section).not.toHaveClass('border', 'rounded-lg', 'bg-card')
+  expect(screen.queryByText('Your requirements studio')).toBeNull()
+  expect(screen.queryByText('From source to review-ready requirements')).toBeNull()
+})
+
+it.each([false, true])('omits qTest controls from the dashboard when connected is %s', async (connected) => {
+  const connect = vi.spyOn(requirementsApi, 'connectQtest')
+  const upload = vi.spyOn(requirementsApi, 'uploadQtest')
+  const disconnect = vi.spyOn(requirementsApi, 'disconnect')
+  const { client } = await dashboard({ ...disconnected, qtest_connected: connected, qtest_project_id: connected ? 7 : null })
+  expect(screen.queryByRole('link', { name: 'qTest authentication' })).toBeNull()
+  expect(screen.queryByRole('region', { name: 'qTest authentication' })).toBeNull()
+  expect(screen.queryByRole('heading', { name: 'Upload destination' })).toBeNull()
+  expect(screen.queryByLabelText('qTest project ID')).toBeNull()
+  expect(screen.queryByLabelText('qTest API token')).toBeNull()
+  expect(screen.queryByLabelText('qTest URL')).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Disconnect qTest' })).toBeNull()
+  expect(screen.getByRole('form', { name: 'AI Gateway connection' })).toBeVisible()
+  expect(client.getQueryData<ConnectionStatus>(['connections'])?.qtest_connected).toBe(connected)
+  expect(screen.getByRole('button', { name: 'Open requirements wizard' })).toBeDisabled()
+  expect(connect).not.toHaveBeenCalled()
+  expect(upload).not.toHaveBeenCalled()
+  expect(disconnect).not.toHaveBeenCalled()
 })
 
 it('opens the wizard only after gateway verification, without requiring optional service connections', async () => {

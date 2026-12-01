@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { createFileRoute, Navigate } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowLeft, ArrowRight, Check, Code2, FileArchive, FileText, Files, FolderOpen, RotateCcw, Sheet, Trash2 } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Check, Code2, FileArchive, FileText, Files, FolderOpen, Plus, RotateCcw } from 'lucide-react'
 import { FileUpload } from '../components/file-upload'
+import { SupportingEvidence } from '../components/supporting-evidence'
+import { ConnectionSettings } from '../components/connection-settings'
 import { DocumentDownload } from '../components/document-download'
 import { Button } from '../components/ui/button'
-import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card'
 import { Input } from '../components/ui/input'
 import { Label } from '../components/ui/label'
 import { Select } from '../components/ui/select'
@@ -15,10 +16,11 @@ import {
 } from '../lib/requirements-api'
 
 export const Route = createFileRoute('/requirements')({
-  validateSearch: (search: Record<string, unknown>): { task?: string } => ({
+  validateSearch: (search: Record<string, unknown>): { task?: string; download?: boolean } => ({
     task: typeof search.task === 'string' ? search.task : undefined,
+    download: search.download === true || search.download === 'true' ? true : undefined,
   }),
-  component: RequirementsRedirect,
+  component: RequirementsResultPage,
 })
 
 type WizardOptions = Omit<AnalysisOptions, 'request_timeout_seconds' | 'top_p' | 'reasoning_effort' | 'verbosity'>
@@ -31,11 +33,10 @@ const initialOptions: WizardOptions = {
   jira_issue_keys: [],
 }
 
-const wizardSteps = ['Application and scope', 'Source and supporting evidence', 'Model settings', 'Review and generate']
+const wizardSteps = ['Application and scope', 'Source and supporting evidence', 'Review and generate']
 const stepDescriptions = [
-  'Name your application and choose the scope of this analysis.',
+  'Application, analysis scope, and model.',
   'Add source code, supporting documents, or both. Include guidance if you have a specific focus.',
-  'Choose one model, then adjust the basic settings if needed.',
   'Check your inputs and settings before generating the report.',
 ]
 
@@ -68,24 +69,94 @@ export function RequirementList({ title, items }: { title: string; items: Requir
   )
 }
 
-function RequirementsRedirect() {
-  const { task } = Route.useSearch()
-  return <Navigate
-    to="/repositories"
-    search={{ task }}
-    replace
-  />
+function RequirementsResultPage() {
+  const { task: resultTaskId, download } = Route.useSearch()
+  const navigate = Route.useNavigate()
+  const [downloadTaskId] = useState(download ? resultTaskId : undefined)
+  useEffect(() => {
+    if (download) void navigate({ search: { task: resultTaskId }, replace: true })
+  }, [download, navigate, resultTaskId])
+  if (!resultTaskId) return <Navigate to="/repositories" search={{ task: undefined }} replace />
+  return <AnalysisResults taskId={resultTaskId} automatically={downloadTaskId === resultTaskId}
+    onNewAnalysis={() => { void navigate({ to: '/repositories', search: { task: undefined } }) }} />
 }
 
-export function RequirementsPanel({
-  taskId,
-  onTaskChange,
-}: {
-  taskId?: string
-  onTaskChange: (taskId: string | undefined) => void
+export function AnalysisResults({ taskId, automatically = false, onNewAnalysis }: {
+  taskId: string
+  automatically?: boolean
+  onNewAnalysis: () => void
 }) {
-  const selectedTask = taskId
   const queryClient = useQueryClient()
+  const task = useQuery({
+    queryKey: ['requirements-task', taskId],
+    queryFn: async () => (await requirementsApi.task(taskId)).data,
+    refetchInterval: (query) => ['pending', 'running'].includes(query.state.data?.status ?? '') ? 1000 : false,
+  })
+  const connections = useQuery({
+    queryKey: ['connections'], queryFn: requirementsApi.connections, refetchInterval: 10000,
+    enabled: task.data?.status === 'success',
+  })
+  const cancel = useMutation({
+    mutationFn: () => requirementsApi.cancel(taskId),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['requirements-task', taskId] }),
+  })
+  const running = task.data?.status === 'pending' || task.data?.status === 'running'
+  const result = task.data?.result?.analysis
+  const canonical = task.data?.result?.canonical
+  const requirementCount = canonical?.analysisSummary.totalRequirements ?? (result
+    ? [...result.highLevelRequirements, ...result.nonFunctionalRequirements]
+      .reduce((total, requirement) => total + 1 + (requirement.childRequirements?.length ?? 0), 0)
+    : undefined)
+
+  return <div className="page-frame space-y-6">
+    <header className="page-header">
+      <div className="space-y-2">
+        <h1 className="page-title flex items-center gap-3"><FileText className="h-7 w-7 shrink-0 text-primary" aria-hidden="true" />Analysis results</h1>
+        <p className="page-description">{canonical?.project.projectName ?? task.data?.metadata?.target_application}</p>
+      </div>
+      <Button type="button" variant="outline" onClick={onNewAnalysis}>
+        <Plus className="mr-2 h-4 w-4" aria-hidden="true" />New analysis
+      </Button>
+    </header>
+    {task.isPending && <p role="status">Loading analysis...</p>}
+    {task.isError && <div className="space-y-3">
+      <p role="alert">{errorMessage(task.error)}</p>
+      <Button type="button" variant="outline" onClick={() => { void task.refetch() }}>Retry status</Button>
+    </div>}
+    {task.data && <section className="space-y-4 border-y py-6" aria-label="Analysis status">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-xl font-semibold">Analysis status</h2>
+        <span className="status-label" data-state={task.data.status}>{task.data.status}</span>
+      </div>
+      {task.data.message && task.data.message.toLowerCase() !== task.data.status && <p>{task.data.message}</p>}
+      <p className="break-all text-sm text-muted-foreground">Task ID: {task.data.task_id}</p>
+      {running && <progress aria-label="Analysis progress" className="h-3 w-full accent-primary" max={100} value={task.data.progress} />}
+      {task.data.error && <p role="alert" className="whitespace-pre-wrap break-words border-l-4 border-destructive bg-red-50 p-4 text-red-800">{task.data.error}</p>}
+      {cancel.isError && <p role="alert">{errorMessage(cancel.error)}</p>}
+      {running && <Button variant="outline" disabled={cancel.isPending} onClick={() => cancel.mutate()}>Cancel analysis</Button>}
+      {task.data.status === 'success' && canonical && <dl className="grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
+        <div><dt className="text-muted-foreground">Analysis mode</dt><dd className="mt-1 text-lg font-semibold">{canonical.project.analysisMode}</dd></div>
+        <div><dt className="text-muted-foreground">Parent requirements</dt><dd className="mt-1 text-lg font-semibold">{canonical.analysisSummary.parentRequirements}</dd></div>
+        <div><dt className="text-muted-foreground">Child requirements</dt><dd className="mt-1 text-lg font-semibold">{canonical.analysisSummary.childRequirements}</dd></div>
+        <div><dt className="text-muted-foreground">Implementation verified</dt><dd className="mt-1 text-lg font-semibold">{canonical.project.implementationVerified}</dd></div>
+      </dl>}
+      {task.data.result?.repository_coverage && <p role="note">
+        Analyzed {task.data.result.repository_coverage.retrievedCodeFiles.toLocaleString()} of
+        {' '}{task.data.result.repository_coverage.indexedCodeFiles.toLocaleString()} eligible readable code files.
+      </p>}
+    </section>}
+    {task.data?.status === 'success' && result && <DocumentDownload key={taskId} taskId={taskId}
+      connectedProjectId={!connections.isError && connections.data?.qtest_connected ? connections.data.qtest_project_id : null}
+      connectedModuleId={!connections.isError ? connections.data?.qtest_module_id : null}
+      requirementCount={requirementCount} automatically={automatically}
+      connectionControls={<ConnectionSettings services={['qtest']} embedded />}
+      projectName={canonical?.project.projectName ?? 'Project'} />}
+  </div>
+}
+
+export function RequirementsPanel({ onTaskChange }: {
+  onTaskChange: (taskId: string, automatically: boolean) => void
+}) {
   const [step, setStep] = useState(0)
   const stepHeading = useRef<HTMLHeadingElement>(null)
   useEffect(() => { stepHeading.current?.focus() }, [step])
@@ -93,14 +164,25 @@ export function RequirementsPanel({
   const [uploads, setUploads] = useState<Uploads>({
     code_files: [], design_files: [], requirements_files: [], story_files: [],
   })
-  const [jiraKeys, setJiraKeys] = useState('')
+  const [fetchingEvidence, setFetchingEvidence] = useState(false)
   const [validationError, setValidationError] = useState('')
-  const [historyMessage, setHistoryMessage] = useState('')
   const [automaticDownload, setAutomaticDownload] = useState(true)
-  const [downloadTaskId, setDownloadTaskId] = useState<string>()
   const connections = useQuery({
     queryKey: ['connections'], queryFn: requirementsApi.connections, refetchInterval: 10000,
   })
+  const qtestProjectId = !connections.isError && connections.data?.qtest_connected
+    ? connections.data.qtest_project_id : null
+  const applications = useQuery({
+    queryKey: ['qtest-applications', qtestProjectId, connections.data?.qtest_connection_revision],
+    queryFn: ({ signal }) => requirementsApi.qtestApplications(qtestProjectId!, signal),
+    enabled: Boolean(qtestProjectId) && step === 0,
+    staleTime: 60_000, gcTime: 0, retry: false, refetchOnWindowFocus: false,
+  })
+  const activeApplications = qtestProjectId && !applications.isError
+    && applications.data?.project_id === qtestProjectId ? applications.data.applications : []
+  const applicationSuggestions = activeApplications.filter((application) =>
+    application.label.toLowerCase().includes(options.target_application.trim().toLowerCase()),
+  ).slice(0, 100)
   const models = useQuery({ queryKey: ['model-profiles'], queryFn: requirementsApi.modelProfiles })
   const selectedModel = models.data?.find((model) => model.id === options.model)
   const manualOverrides = options.allow_unverified_parameters === true
@@ -110,54 +192,13 @@ export function RequirementsPanel({
     queryKey: ['requirements-configuration'],
     queryFn: async () => (await requirementsApi.configuration()).data,
   })
-  const task = useQuery({
-    queryKey: ['requirements-task', selectedTask],
-    queryFn: async () => (await requirementsApi.task(selectedTask!)).data,
-    enabled: Boolean(selectedTask),
-    refetchInterval: (query) => {
-      const status = query.state.data?.status
-      return status === 'pending' || status === 'running' ? 1000 : false
-    },
-  })
-  const history = useQuery({
-    queryKey: ['requirements-history'],
-    queryFn: async () => (await requirementsApi.tasks()).data.tasks,
-    refetchInterval: 5000,
-  })
   const submit = useMutation({
     mutationFn: (payload: { options: AnalysisOptions; uploads: Uploads }) =>
       requirementsApi.submit(payload.options, payload.uploads),
-    onSuccess: async ({ data }) => {
-      setDownloadTaskId(automaticDownload ? data.task_id : undefined)
-      onTaskChange(data.task_id)
-      await queryClient.invalidateQueries({ queryKey: ['requirements-history'] })
+    onSuccess: ({ data }) => {
+      onTaskChange(data.task_id, automaticDownload)
     },
   })
-  const cancel = useMutation({
-    mutationFn: () => requirementsApi.cancel(selectedTask!),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ['requirements-task', selectedTask] })
-      await queryClient.invalidateQueries({ queryKey: ['requirements-history'] })
-    },
-  })
-  const clearHistory = useMutation({
-    mutationFn: requirementsApi.clearAnalysisHistory,
-    onSuccess: async ({ data }) => {
-      if (selectedTask && data.deleted_task_ids.includes(selectedTask)) {
-        onTaskChange(undefined)
-      }
-      setHistoryMessage(
-        `Cleared ${data.deleted_count} saved ${data.deleted_count === 1 ? 'analysis' : 'analyses'}. `
-        + `${data.active_count} active ${data.active_count === 1 ? 'analysis was' : 'analyses were'} kept. `
-        + 'Indexed repositories were not changed.',
-      )
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['requirements-history'] }),
-        queryClient.invalidateQueries({ queryKey: ['requirements-task'] }),
-      ])
-    },
-  })
-  const running = task.data?.status === 'pending' || task.data?.status === 'running'
   const codeSource = options.code_source
   const needsDiagramRenderer = codeSource !== 'uploads' || uploads.code_files.length > 0
   const diagramRendererMissing = config.data?.diagram_renderer_configured === false
@@ -170,12 +211,8 @@ export function RequirementsPanel({
   }
 
   function validateStep(currentStep: number): string {
+    if (currentStep === 0 && !options.target_application.trim()) return 'Enter the target application before continuing.'
     if (currentStep === 0) {
-      if (!options.target_application.trim()) return 'Enter the target application before continuing.'
-      return ''
-    }
-    const keys = jiraKeys.split(/[\s,;]+/).filter(Boolean)
-    if (currentStep === 2) {
       if (!connections.data?.gateway_connected) return 'Verify and connect AI Gateway on the dashboard before analysis.'
       if (!selectedModel) return 'Select an administrator-configured model.'
       if (options.temperature !== undefined && (!temperatureEnabled
@@ -188,11 +225,6 @@ export function RequirementsPanel({
       return ''
     }
     if (currentStep !== 1) return ''
-    if (keys.some((key) => !/^[A-Za-z][A-Za-z0-9_]*-\d+$/.test(key))) {
-      return 'Use Jira issue keys such as TIP-123, separated by commas or spaces.'
-    }
-    if (keys.length > 20) return 'Import at most 20 Jira issue keys per analysis.'
-    if (keys.length && !connections.data?.jira_connected) return 'Verify and connect Jira on the dashboard before importing stories.'
     if (options.selected_path && options.analysis_mode === 'FULL') {
       return 'Selected paths require INCREMENTAL or UNKNOWN scope.'
     }
@@ -203,7 +235,7 @@ export function RequirementsPanel({
       } catch { return 'Provide an authorized HTTPS repository URL.' }
     }
     if (codeSource === 'local' && !options.local_path?.trim()) return 'Enter a server path inside the configured allowed root.'
-    if (codeSource === 'uploads' && !Object.values(uploads).some((files) => files.length) && !keys.length) {
+    if (codeSource === 'uploads' && !Object.values(uploads).some((files) => files.length)) {
       return 'Provide source code, supporting evidence, or both.'
     }
     if (needsDiagramRenderer && diagramRendererMissing) {
@@ -221,9 +253,9 @@ export function RequirementsPanel({
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (fetchingEvidence || submit.isPending) return
     setValidationError('')
     submit.reset()
-    cancel.reset()
     for (let currentStep = 0; currentStep <= step; currentStep += 1) {
       const error = validateStep(currentStep)
       if (error) {
@@ -237,32 +269,17 @@ export function RequirementsPanel({
       return
     }
     submit.mutate({
-      options: { ...options, jira_issue_keys: jiraKeys.split(/[\s,;]+/).filter(Boolean) },
+      options,
       uploads,
     })
   }
 
-  const result = task.data?.result?.analysis
-  const canonical = task.data?.result?.canonical
-  const analysisHistory = history.data?.filter((item) => item.metadata?.kind === 'analysis') ?? []
-  function clearPreviousAnalyses() {
-    if (!analysisHistory.length || clearHistory.isPending) return
-    const confirmed = window.confirm(
-      'Clear saved analysis history and its generated outputs? Indexed repository data will be kept.',
-    )
-    if (!confirmed) return
-    setHistoryMessage('')
-    clearHistory.mutate()
-  }
   return (
-    <div className="mx-auto w-full max-w-7xl space-y-6">
-      <header className="space-y-2">
-        <h1 className="flex items-center gap-3 text-2xl font-semibold sm:text-3xl">
+    <div className="page-frame space-y-4">
+      <header className="page-header">
+        <h1 className="page-title flex items-center gap-3">
           <FileText className="h-7 w-7 shrink-0 text-primary" aria-hidden="true" />Generate requirements
         </h1>
-        <p className="max-w-3xl text-muted-foreground">
-          Provide source code, supporting evidence, or both. At least one input is required.
-        </p>
       </header>
       {config.isError && <p role="alert">Backend configuration unavailable: {errorMessage(config.error)}</p>}
       {config.data?.analysis_prompts_configured === false && (
@@ -292,63 +309,85 @@ export function RequirementsPanel({
           SQLite result storage is unavailable. Check that the backend data directory is writable.
         </p>
       )}
-      <nav aria-label="Requirements progress" className="rounded-xl border bg-card p-2">
-        <ol className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+      <nav aria-label="Requirements progress" className="border-b">
+        <ol className="grid grid-cols-3 gap-3">
           {wizardSteps.map((label, index) => <li key={label}
+            aria-label={label}
             aria-current={step === index ? 'step' : undefined}
-            className={`flex items-center gap-3 rounded-lg px-3 py-3 text-sm ${step === index ? 'bg-secondary font-semibold text-primary' : 'text-muted-foreground'}`}>
+            className={`flex min-w-0 items-center gap-2 border-b-2 py-3 text-sm md:gap-3 ${step === index ? 'border-primary font-semibold text-primary' : 'border-transparent text-muted-foreground'}`}>
             <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full border ${index <= step
               ? 'border-primary bg-primary text-primary-foreground' : 'bg-background'}`} aria-hidden="true">
               {index < step ? <Check className="h-4 w-4" /> : index + 1}
-            </span>{label}
+            </span><span className="hidden min-w-0 md:inline">{label}</span>
+            <span className="min-w-0 md:hidden">{['Scope', 'Evidence', 'Review'][index]}</span>
           </li>)}
         </ol>
       </nav>
-      <div className="space-y-1">
+      <div className={step === 0 ? 'sr-only' : 'space-y-1'}>
         <h2 ref={stepHeading} tabIndex={-1} className="text-xl font-semibold outline-none">
           <span className="text-sm font-normal text-muted-foreground">Step {step + 1} of {wizardSteps.length}: </span>{wizardSteps[step]}
         </h2>
         <p className="text-sm text-muted-foreground">{stepDescriptions[step]}</p>
       </div>
       <form onSubmit={onSubmit} noValidate aria-describedby={validationError ? 'wizard-error' : undefined}>
-        <fieldset disabled={submit.isPending || running} className="space-y-4 disabled:opacity-70">
-          <div hidden={step !== 0}>
-          <Card>
-            <CardHeader className="p-4 pb-3"><CardTitle>Application and analysis scope</CardTitle></CardHeader>
-            <CardContent className="grid gap-4 px-4 pb-4 md:grid-cols-2">
+        <fieldset disabled={submit.isPending || fetchingEvidence}
+          className={`min-w-0 disabled:opacity-70 ${step === 0 ? 'grid items-start gap-4 lg:grid-cols-2 lg:gap-x-10' : 'space-y-6'}`}>
+          <div hidden={step !== 0} className="min-w-0">
+          <section className="space-y-4" aria-label="Application and analysis scope">
+            <h3 className="text-lg font-semibold">Application and scope</h3>
+            <div className="space-y-4">
               <div className="space-y-2">
                 <Label htmlFor="application">Target application</Label>
-                <Input id="application" required maxLength={200} value={options.target_application}
-                  onChange={(e) => setOptions({ ...options, target_application: e.target.value })} />
+                <div className="flex min-w-0 items-center gap-2">
+                  <Input id="application" required maxLength={200} value={options.target_application}
+                    className="min-w-0 flex-1" list={qtestProjectId ? 'qtest-applications' : undefined}
+                    onChange={(e) => setOptions({ ...options, target_application: e.target.value })} />
+                  {qtestProjectId && <Button type="button" variant="outline" size="icon"
+                    className="shrink-0" title="Refresh qTest applications" aria-label="Refresh qTest applications"
+                    disabled={applications.isFetching} onClick={() => { void applications.refetch() }}>
+                    <RotateCcw className={`h-4 w-4 ${applications.isFetching ? 'animate-spin motion-reduce:animate-none' : ''}`} aria-hidden="true" />
+                  </Button>}
+                </div>
+                {qtestProjectId && <>
+                  <datalist id="qtest-applications">
+                    {applicationSuggestions.map((application) => <option key={application.label} value={application.label} />)}
+                  </datalist>
+                  {applications.isFetching ? <p className="text-xs text-muted-foreground" role="status">Loading qTest applications...</p>
+                    : applications.isError ? <p className="text-xs text-destructive" role="alert">
+                      Could not load qTest applications: {errorMessage(applications.error)}
+                    </p> : applications.isSuccess && <p className="text-xs text-muted-foreground" role="status">
+                      {activeApplications.length} active qTest application{activeApplications.length === 1 ? '' : 's'}
+                    </p>}
+                </>}
               </div>
               <div className="space-y-2">
                 <Label htmlFor="analysis-mode">Scope</Label>
                 <Select id="analysis-mode" value={options.analysis_mode}
                   onChange={(e) => setOptions({ ...options, analysis_mode: e.target.value as AnalysisOptions['analysis_mode'] })}>
-                  <option value="INCREMENTAL">Incremental: selected artifacts only</option>
-                  <option value="FULL">Full: I am supplying the complete selected scope (within model limits)</option>
+                  <option value="INCREMENTAL">Incremental: selected artifacts</option>
+                  <option value="FULL">Full: complete supplied scope</option>
                   <option value="UNKNOWN">Unknown completeness</option>
                 </Select>
               </div>
-              <div className="space-y-2 border-t pt-4 md:col-span-2">
+              <div className="space-y-2 border-t pt-3">
                 <Label htmlFor="memory-project-id">Project ID for draft memories (optional)</Label>
-                <Input id="memory-project-id" className="max-w-xl" maxLength={200} value={options.memory_project_id ?? ''}
+                <Input id="memory-project-id" maxLength={200} value={options.memory_project_id ?? ''}
                   onChange={(e) => setOptions({ ...options, memory_project_id: e.target.value || undefined })} />
-                <p className="text-sm text-muted-foreground">Reuse an ID to save draft requirements locally. Leave blank to disable saving.</p>
+                <p className="text-sm text-muted-foreground">Leave blank to disable saving.</p>
               </div>
-            </CardContent>
-          </Card>
+            </div>
+          </section>
           </div>
           <div hidden={step !== 1} className="space-y-4">
-          <div className="grid items-start gap-4 lg:grid-cols-2">
-          <Card role="region" aria-label="Source code inputs">
-            <CardHeader className="p-4 pb-3"><CardTitle>Source code</CardTitle></CardHeader>
-            <CardContent className="space-y-3 px-4 pb-4">
+          <div className="grid items-start gap-8 lg:grid-cols-2">
+          <section aria-label="Source code inputs" className="min-w-0 space-y-5">
+            <h3 className="text-xl font-semibold">Source code</h3>
+            <div className="space-y-4">
               <Label htmlFor="code-source">Source</Label>
               <Select id="code-source" value={codeSource}
                 onChange={(e) => setCodeSource(e.target.value as AnalysisOptions['code_source'])}>
                 <option value="uploads">Upload files, folder, or ZIP</option>
-                <option value="repository">GitHub / GitLab / Bitbucket repository</option>
+                <option value="repository">Git repository</option>
                 {config.data?.server_directories_enabled && <option value="local">Allowed server directory</option>}
               </Select>
               {codeSource === 'uploads' && <>
@@ -404,38 +443,12 @@ export function RequirementsPanel({
                 <Input id="local-path" required value={options.local_path ?? ''}
                   onChange={(e) => setOptions({ ...options, local_path: e.target.value })} />
               </div>}
-            </CardContent>
-          </Card>
-          <Card role="region" aria-label="Supporting evidence inputs">
-            <CardHeader className="p-4 pb-3"><CardTitle>Supporting evidence</CardTitle></CardHeader>
-            <CardContent className="space-y-4 px-4 pb-4">
-              <div className="grid gap-3">
-                <FileUpload id="design-files" title="Design documents" action="Upload designs"
-                  compact
-                  formats="DOCX, PDF, TXT, MD" accept=".docx,.pdf,.txt,.md" icon={FileText}
-                  files={uploads.design_files}
-                  onChange={(files) => setUploads({ ...uploads, design_files: files })} />
-                <FileUpload id="requirements-files" title="Existing requirements" action="Upload Excel"
-                  compact
-                  formats="XLSX, XLS" accept=".xlsx,.xls" icon={Sheet}
-                  files={uploads.requirements_files}
-                  onChange={(files) => setUploads({ ...uploads, requirements_files: files })} />
-                <FileUpload id="story-files" title="Jira stories" action="Upload evidence"
-                  compact
-                  formats="JSON, TXT, MD" accept=".json,.txt,.md" icon={Files}
-                  files={uploads.story_files}
-                  onChange={(files) => setUploads({ ...uploads, story_files: files })} />
-              </div>
-              {config.data?.jira_configured && <div className="space-y-2">
-                <Label htmlFor="jira-keys">Jira story keys (optional)</Label>
-                <Input id="jira-keys" placeholder="TIP-123, TIP-456" value={jiraKeys}
-                  onChange={(e) => setJiraKeys(e.target.value)} />
-              </div>}
-            </CardContent>
-          </Card>
+            </div>
+          </section>
+          <SupportingEvidence uploads={uploads} onChange={setUploads} onBusyChange={setFetchingEvidence} />
           </div>
-          <Card role="region" aria-label="Analysis guidance">
-            <CardContent className="space-y-3 p-4">
+          <section aria-label="Analysis guidance" className="border-t py-6">
+            <div className="space-y-3">
               <Label htmlFor="analysis-focus">Enter your prompt to guide the analysis process</Label>
               <textarea id="analysis-focus" maxLength={2000} rows={4}
                 aria-describedby="analysis-focus-help analysis-focus-count"
@@ -447,15 +460,15 @@ export function RequirementsPanel({
                 <p id="analysis-focus-help">Optional guidance for the model. All supplied evidence will still be analyzed.</p>
                 <p id="analysis-focus-count">{(options.focus ?? '').length.toLocaleString()} / 2,000 characters</p>
               </div>
-            </CardContent>
-          </Card>
+            </div>
+          </section>
           </div>
-          <section hidden={step !== 2} className="space-y-4">
+          <section hidden={step !== 0} className="min-w-0 space-y-4 border-t pt-5 lg:border-l lg:border-t-0 lg:pl-10 lg:pt-0" aria-label="Model settings">
             {models.isError && <p role="alert">Model profiles unavailable: {errorMessage(models.error)}</p>}
             {connections.isError && <p role="alert">Connection status unavailable: {errorMessage(connections.error)}</p>}
-            <Card>
-            <CardContent className="space-y-5 p-4 sm:p-5">
-            <div className="max-w-xl space-y-2">
+            <h3 className="text-lg font-semibold">Model settings</h3>
+            <div className="space-y-4">
+            <div className="space-y-2">
               <Label htmlFor="analysis-model">Model</Label>
               <Select id="analysis-model" value={options.model ?? ''}
                 onChange={(event) => setOptions({ ...options, model: event.target.value || undefined,
@@ -465,21 +478,11 @@ export function RequirementsPanel({
               </Select>
             </div>
             {models.data?.length === 0 && <p role="alert">No administrator-configured models are available.</p>}
-            {selectedModel && <dl className="grid grid-cols-3 gap-3 rounded-lg bg-background p-3 sm:p-4">
-              <div><dt className="min-h-8 text-xs text-muted-foreground sm:min-h-0">Input-token budget</dt><dd className="mt-1 font-medium">{selectedModel.input_token_budget.toLocaleString()}</dd></div>
-              <div><dt className="min-h-8 text-xs text-muted-foreground sm:min-h-0">Output-token reserve</dt><dd className="mt-1 font-medium">{selectedModel.output_token_reserve.toLocaleString()}</dd></div>
-              <div><dt className="min-h-8 text-xs text-muted-foreground sm:min-h-0">Context limit</dt><dd className="mt-1 font-medium">{selectedModel.context_token_limit.toLocaleString()}</dd></div>
+            {selectedModel && <dl className="grid grid-cols-3 gap-3 border-y py-3 text-sm tabular-nums">
+              <div><dt className="text-xs text-muted-foreground">Input budget</dt><dd className="mt-1 font-semibold">{selectedModel.input_token_budget.toLocaleString()}</dd></div>
+              <div><dt className="text-xs text-muted-foreground">Output reserve</dt><dd className="mt-1 font-semibold">{selectedModel.output_token_reserve.toLocaleString()}</dd></div>
+              <div><dt className="text-xs text-muted-foreground">Context limit</dt><dd className="mt-1 font-semibold">{selectedModel.context_token_limit.toLocaleString()}</dd></div>
             </dl>}
-            <label className="flex items-start gap-2 text-sm font-medium">
-              <input type="checkbox" className="mt-1 h-4 w-4 shrink-0" disabled={!selectedModel} checked={manualOverrides}
-                aria-describedby="manual-parameters-status"
-                onChange={(event) => setOptions({ ...options, allow_unverified_parameters: event.target.checked || undefined,
-                  temperature: event.target.checked || selectedModel?.supports_temperature ? options.temperature : undefined })} />
-              Manual temperature override
-            </label>
-            <p id="manual-parameters-status" className="text-sm text-muted-foreground" role="status">
-              {manualOverrides ? 'Unverified temperature enabled. The gateway may reject unsupported values.' : 'Model profile capability checks active.'}
-            </p>
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2">
                 <Label htmlFor="temperature">Temperature</Label>
@@ -499,17 +502,27 @@ export function RequirementsPanel({
                 {selectedModel && <p className="text-sm text-muted-foreground">Per-request cap: {selectedModel.output_token_reserve.toLocaleString()} tokens</p>}
               </div>
             </div>
-            <Button type="button" variant="ghost" size="sm" disabled={!selectedModel} className="gap-2"
-              onClick={() => { setOptions({ ...options, temperature: undefined, max_output_tokens: undefined,
-                allow_unverified_parameters: undefined }); setValidationError('') }}>
-              <RotateCcw className="h-4 w-4" aria-hidden="true" />Reset model settings
-            </Button>
-            </CardContent>
-            </Card>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <label className="flex items-center gap-2 text-sm font-medium">
+                <input type="checkbox" className="h-4 w-4 shrink-0" disabled={!selectedModel} checked={manualOverrides}
+                  aria-describedby={manualOverrides ? 'manual-parameters-status' : undefined}
+                  onChange={(event) => setOptions({ ...options, allow_unverified_parameters: event.target.checked || undefined,
+                    temperature: event.target.checked || selectedModel?.supports_temperature ? options.temperature : undefined })} />
+                Manual temperature override
+              </label>
+              <Button type="button" variant="ghost" size="icon" disabled={!selectedModel}
+                title="Reset model settings" aria-label="Reset model settings"
+                onClick={() => { setOptions({ ...options, temperature: undefined, max_output_tokens: undefined,
+                  allow_unverified_parameters: undefined }); setValidationError('') }}>
+                <RotateCcw className="h-4 w-4" aria-hidden="true" />
+              </Button>
+            </div>
+            {manualOverrides && <p id="manual-parameters-status" className="text-sm text-amber-800" role="status">
+              Unverified temperature enabled. The gateway may reject unsupported values.
+            </p>}
+            </div>
           </section>
-          <section hidden={step !== 3} className="space-y-4">
-            <Card>
-            <CardContent className="space-y-5 p-4 sm:p-5">
+          <section hidden={step !== 2} className="space-y-5 border-y py-6">
             <dl className="grid gap-x-6 gap-y-4 text-sm sm:grid-cols-2 [&_dd]:mt-1 [&_dd]:font-medium">
               <div><dt className="text-sm text-muted-foreground">Target application</dt><dd className="break-words">{options.target_application}</dd></div>
               <div><dt className="text-sm text-muted-foreground">Scope</dt><dd>{options.analysis_mode}</dd></div>
@@ -521,7 +534,6 @@ export function RequirementsPanel({
               <div><dt className="text-sm text-muted-foreground">Parameter validation</dt><dd>{manualOverrides ? 'Manual temperature override; gateway support unverified' : 'Configured model capabilities'}</dd></div>
               <div><dt className="text-sm text-muted-foreground">Temperature</dt><dd>{temperatureEnabled ? options.temperature ?? modelDefaults?.temperature ?? 'Gateway default' : 'Not enabled; omitted'}</dd></div>
               <div><dt className="text-sm text-muted-foreground">Maximum output tokens</dt><dd>{(options.max_output_tokens ?? modelDefaults?.max_output_tokens ?? selectedModel?.output_token_reserve)?.toLocaleString()}</dd></div>
-              <div><dt className="text-sm text-muted-foreground">Jira stories</dt><dd className="break-words">{jiraKeys || 'Not supplied'}</dd></div>
               <div><dt className="text-sm text-muted-foreground">Analysis prompt</dt><dd className="whitespace-pre-wrap break-words">{options.focus || 'Not supplied'}</dd></div>
             </dl>
             <div className="grid gap-4 sm:grid-cols-2">
@@ -537,15 +549,13 @@ export function RequirementsPanel({
             Automatically download the final requirements DOCX when analysis finishes
           </label>
           </div>
-            </CardContent>
-            </Card>
           </section>
-          <div className="flex items-center justify-between gap-3 rounded-xl border bg-card p-4">
+          <div className="wizard-actions lg:col-span-2" data-step={step}>
           <Button type="button" variant="outline" disabled={step === 0}
             onClick={() => { setStep(step - 1); setValidationError('') }}>
             <ArrowLeft className="mr-2 h-4 w-4" aria-hidden="true" />Back
           </Button>
-          {step < 3 ? <Button type="submit">Continue<ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" /></Button>
+          {step < wizardSteps.length - 1 ? <Button type="submit">Continue<ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" /></Button>
             : <Button type="submit" className="shadow-sm"
             disabled={!config.data?.gateway_configured || !config.data?.gateway_auth_configured
               || !connections.data?.gateway_connected || !selectedModel
@@ -556,89 +566,11 @@ export function RequirementsPanel({
           </div>
         </fieldset>
       </form>
-      {(validationError || submit.isError || cancel.isError) && (
+      {(validationError || submit.isError) && (
         <p id="wizard-error" role="alert" className="whitespace-pre-wrap break-words rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800">
-          {validationError || errorMessage(submit.error || cancel.error)}
+          {validationError || errorMessage(submit.error)}
         </p>
       )}
-      {task.isError && <p role="alert">{errorMessage(task.error)}</p>}
-      {task.data && <Card>
-        <CardHeader className="flex-row flex-wrap items-center justify-between gap-3 space-y-0">
-          <CardTitle>Analysis status</CardTitle>
-          <span className="rounded-full bg-secondary px-3 py-1 text-sm font-medium capitalize text-secondary-foreground">
-            {task.data.status}
-          </span>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          {task.data.message && task.data.message.toLowerCase() !== task.data.status && <p>{task.data.message}</p>}
-          <p className="break-all text-xs text-muted-foreground">Task ID: {task.data.task_id}</p>
-          {task.data.result?.repository_coverage && (
-            <p role="note" className="text-sm">
-              Analyzed {task.data.result.repository_coverage.retrievedCodeFiles.toLocaleString()} of
-              {' '}{task.data.result.repository_coverage.indexedCodeFiles.toLocaleString()} eligible readable code files
-              {' '}across {task.data.result.repository_coverage.analysisBatchCount.toLocaleString()} bounded model batches.
-            </p>
-          )}
-          {running && <progress aria-label="Analysis progress" className="h-2 w-full accent-primary" max={100} value={task.data.progress} />}
-          {task.data.error && <p role="alert" className="whitespace-pre-wrap break-words rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800">{task.data.error}</p>}
-          {running && <Button variant="outline" disabled={cancel.isPending} onClick={() => cancel.mutate()}>Cancel analysis</Button>}
-          {task.data.status === 'success' && canonical && (
-            <div className="grid gap-2 rounded border p-3 text-sm sm:grid-cols-2">
-              <p>Analysis mode: {canonical.project.analysisMode}</p>
-              <p>Parent requirements: {canonical.analysisSummary.parentRequirements}</p>
-              <p>Child requirements: {canonical.analysisSummary.childRequirements}</p>
-              <p>Implementation verified: {canonical.project.implementationVerified}</p>
-            </div>
-          )}
-          {task.data.status === 'success' && result && <DocumentDownload key={task.data.task_id} taskId={task.data.task_id}
-            connectedProjectId={!connections.isError && connections.data?.qtest_connected ? connections.data.qtest_project_id : null}
-            connectedModuleId={!connections.isError ? connections.data?.qtest_module_id : null}
-            requirementCount={canonical?.requirements.length}
-            automatically={downloadTaskId === task.data.task_id}
-            projectName={canonical?.project.projectName ?? 'Project'} />}
-        </CardContent>
-      </Card>}
-      <Card>
-        <CardHeader className="flex-row flex-wrap items-center justify-between gap-4 space-y-0">
-          <div className="space-y-1">
-            <CardTitle>Previous analyses</CardTitle>
-            <p className="text-sm text-muted-foreground">
-              Open a saved report, or clear reports and outputs without removing indexed repositories.
-            </p>
-          </div>
-          <Button type="button" variant="outline"
-            className="border-red-200 text-destructive hover:bg-red-50"
-            disabled={!analysisHistory.length || history.isPending || clearHistory.isPending}
-            onClick={clearPreviousAnalyses}>
-            <Trash2 className="mr-2 h-4 w-4" aria-hidden="true" />
-            {clearHistory.isPending ? 'Clearing…' : 'Clear analysis history'}
-          </Button>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          {history.isError && <p role="alert">{errorMessage(history.error)}</p>}
-          {clearHistory.isError && <p role="alert">{errorMessage(clearHistory.error)}</p>}
-          {historyMessage && <p role="status">{historyMessage}</p>}
-          {history.data && analysisHistory.length === 0 && (
-            <p className="rounded-md border border-dashed p-4 text-sm text-muted-foreground">
-              No previous analyses.
-            </p>
-          )}
-          <div className="max-h-80 overflow-y-auto">
-          {analysisHistory.map((item) => (
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b py-3 last:border-b-0"
-              key={item.task_id}>
-              <Button variant="link" className="h-auto min-w-0 justify-start whitespace-normal break-all text-left" onClick={() => onTaskChange(item.task_id)}>
-                {item.metadata?.target_application || item.task_id}
-              </Button>
-              <span className="rounded-full bg-secondary px-2.5 py-1 text-xs font-medium text-secondary-foreground">
-                {item.status}
-              </span>
-              <time className="text-sm text-muted-foreground">{new Date(item.created_at).toLocaleString()}</time>
-            </div>
-          ))}
-          </div>
-        </CardContent>
-      </Card>
     </div>
   )
 }

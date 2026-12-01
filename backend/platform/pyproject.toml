@@ -1,0 +1,78 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tip-backend"
+version = "0.1.0"
+description = "Test Intelligence Platform: evidence-backed requirements and reviewed test coverage"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "pydantic>=2.10,<3",
+    "pydantic-settings>=2.7,<3",
+    "SQLAlchemy[asyncio]>=2.0.36,<2.1",
+    "alembic>=1.14,<2",
+    "aioodbc>=0.5,<0.6",
+    "pyodbc>=5.2,<6",
+    "httpx>=0.28,<1",
+    "python-multipart>=0.0.20,<1",
+    "sqlparse>=0.5.3,<1",
+    "PyYAML>=6.0,<7",
+    "defusedxml>=0.7,<1",
+    "uvicorn[standard]>=0.34,<1",
+]
+
+[project.optional-dependencies]
+demo = ["aiosqlite>=0.20,<1"]
+excel = ["openpyxl>=3.1.5,<4"]
+dev = [
+    "pytest>=8.3,<10",
+    "pytest-asyncio>=0.25,<2",
+    "pytest-cov>=6,<8",
+    "aiosqlite>=0.20,<1",
+    "ruff>=0.11,<1",
+    "mypy>=1.15,<2",
+    "types-PyYAML>=6,<7",
+    "types-defusedxml>=0.7,<1",
+    "openpyxl>=3.1.5,<4",
+    "types-openpyxl>=3.1,<4",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra --strict-markers --import-mode=importlib"
+filterwarnings = ["error"]
+markers = ["sqlserver: requires an explicitly configured live SQL Server"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "tip"]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = ["$MYPY_CONFIG_FILE_DIR/..", "$MYPY_CONFIG_FILE_DIR"]
+strict = true
+plugins = ["pydantic.mypy"]
+files = ["app"]
+
+[tool.coverage.run]
+branch = true
+source = ["app"]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true

@@ -25,6 +25,7 @@ TEXT_EXTENSIONS = {
     ".cs", ".go", ".rs", ".rb", ".php", ".c", ".cpp", ".h", ".hpp",
     ".swift", ".scala", ".sql", ".json", ".yaml", ".yml", ".toml",
     ".xml", ".html", ".css", ".scss", ".md", ".txt", ".graphql",
+    ".jsp", ".jspx", ".jspf", ".tag", ".tagx", ".tld",
     ".proto", ".tf", ".ini", ".cfg", ".properties", ".sh", ".vue", ".svelte",
 }
 EXCLUDED_DIRS = {
@@ -447,11 +448,18 @@ def adf_text(value) -> str:
         return value
     if isinstance(value, dict):
         text = value.get("text", "")
-        children = "\n".join(adf_text(child) for child in value.get("content", []))
+        content = value.get("content", [])
+        if not isinstance(text, str) or not isinstance(content, list):
+            raise ValueError("Jira document text and content have invalid types")
+        children = "\n".join(adf_text(child) for child in content)
         return "\n".join(part for part in (text, children) if part)
     if value is None:
         return ""
     return json.dumps(value, ensure_ascii=False)
+
+
+class JiraStoryError(ValueError):
+    pass
 
 
 def jira_stories(keys: list[str], settings: Settings, extractor: Extractor) -> list[Artifact]:
@@ -471,17 +479,30 @@ def jira_stories(keys: list[str], settings: Settings, extractor: Extractor) -> l
     headers = {} if auth else {"Authorization": f"Bearer {token}"}
     result = []
     with httpx.Client(timeout=30, follow_redirects=False, auth=auth, headers=headers) as client:
-        for key in dict.fromkeys(keys):
+        for key in dict.fromkeys(key.strip().upper() for key in keys):
             response = client.get(
                 f"{settings.jira_base_url}/rest/api/{settings.jira_api_version}/issue/{key}",
                 params={"fields": ",".join(fields)},
             )
             if response.status_code != 200:
-                raise ValueError(f"Jira returned HTTP {response.status_code} for {key}")
-            issue = response.json()
+                reasons = {
+                    401: "The Jira credentials were rejected or expired. Reconnect Jira.",
+                    403: "The connected account does not have permission to read this story.",
+                    404: "The story was not found or is not accessible. Check the key and configured API version.",
+                    429: "Jira rate-limited the request. Try again later.",
+                }
+                reason = reasons.get(response.status_code, "Check the configured Jira URL, API version, and service availability.")
+                raise JiraStoryError(f"Jira returned HTTP {response.status_code} for {key}. {reason}")
+            try:
+                issue = response.json()
+            except ValueError:
+                raise JiraStoryError(f"Jira returned invalid JSON for {key}.") from None
+            if not isinstance(issue, dict):
+                raise JiraStoryError(f"Jira returned an invalid story for {key}.")
             supplied = issue.get("fields")
-            if not isinstance(supplied, dict) or not supplied.get("summary"):
-                raise ValueError(f"Jira returned no readable story for {key}")
+            if (not isinstance(supplied, dict) or not isinstance(supplied.get("summary"), str)
+                    or not supplied["summary"].strip()):
+                raise JiraStoryError(f"Jira returned no readable story for {key}.")
             content = {
                 "id": issue.get("key", key),
                 "title": supplied["summary"],

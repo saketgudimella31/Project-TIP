@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tip-backend"
 version = "1.0.0"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.115,<1",
   "uvicorn>=0.32,<1",
@@ -30,10 +30,19 @@ browser = ["playwright>=1.50,<2"]
 graph = ["kuzu>=0.11.3,<0.12"]
 semantic = ["sentence-transformers>=5,<6"]
 test = ["pytest>=8,<9", "xlwt>=1.3,<2"]
+platform = [
+  "SQLAlchemy[asyncio]>=2.0.36,<2.1", "alembic>=1.14,<2",
+  "aioodbc>=0.5,<0.6", "pyodbc>=5.2,<6", "sqlparse>=0.5.3,<1", "PyYAML>=6,<7",
+]
+platform-test = [
+  "aiosqlite>=0.20,<1", "pytest-asyncio>=0.25,<2", "ruff>=0.11,<1",
+  "mypy>=1.15,<2", "types-PyYAML>=6,<7", "types-defusedxml>=0.7,<1",
+  "types-openpyxl>=3.1,<4",
+]
 
 [tool.setuptools.packages.find]
-where = [".", "../src"]
-include = ["tip*", "codebase_rag*"]
+where = [".", "platform", "../src"]
+include = ["tip*", "app*", "codebase_rag*"]
 
 [tool.setuptools.package-data]
 tip = ["prompts/*.txt", "render-mermaid.mjs", "model_profiles.json"]

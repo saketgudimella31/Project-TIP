@@ -37,6 +37,19 @@ window.SVGElement.prototype.getBBox = function getBBox() {
     throw new Error("Cannot measure Mermaid SVG element");
   }
 
+  const originals = [this, ...this.querySelectorAll("*")];
+  const measured = [element, ...element.querySelectorAll("*")];
+  for (const [index, measuredElement] of measured.entries()) {
+    const fontSize = Number.parseFloat(window.getComputedStyle(originals[index]).fontSize) || 16;
+    for (const attribute of ["x", "y", "dx", "dy"]) {
+      const value = measuredElement.getAttribute(attribute) || "";
+      const match = /^(-?(?:\d+(?:\.\d*)?|\.\d+))em$/.exec(value);
+      if (match) {
+        measuredElement.setAttribute(attribute, String(Number(match[1]) * fontSize));
+      }
+    }
+  }
+
   const bounds = element.getBBox();
 
   return {
@@ -76,23 +89,30 @@ try {
   const mermaidUrl = pathToFileURL(require.resolve("mermaid"));
   const { default: mermaid } = await import(mermaidUrl.href);
 
-    mermaid.initialize({
+  mermaid.initialize({
     startOnLoad: false,
     securityLevel: "strict",
-    theme: "default",
+    theme: "base",
+    look: "classic",
+    fontFamily: "Arial, sans-serif",
     themeVariables: {
       background: "#ffffff",
-      primaryColor: "#e8eef8",
-      primaryTextColor: "#111111",
-      primaryBorderColor: "#334155",
-      lineColor: "#334155",
-      secondaryColor: "#f1f5f9",
+      fontSize: "16px",
+      primaryColor: "#eef4f5",
+      primaryTextColor: "#162b33",
+      primaryBorderColor: "#42616b",
+      lineColor: "#42616b",
+      secondaryColor: "#f4f5f6",
       tertiaryColor: "#ffffff",
     },
     htmlLabels: false,
     flowchart: {
       htmlLabels: false,
       useMaxWidth: false,
+      nodeSpacing: 40,
+      rankSpacing: 50,
+      padding: 32,
+      diagramPadding: 16,
     },
     class: {
       htmlLabels: false,
@@ -101,9 +121,16 @@ try {
   });
 
   const { svg } = await mermaid.render("tip-generated-diagram", source);
+  const svgDocument = new window.DOMParser().parseFromString(svg, "image/svg+xml");
+  const viewBox = svgDocument.documentElement.getAttribute("viewBox");
+  const dimensions = (viewBox || "").trim().split(/[\s,]+/).map(Number);
+  const [, , svgWidth, svgHeight] = dimensions;
+  if (dimensions.length !== 4 || !dimensions.every(Number.isFinite) || svgWidth <= 0 || svgHeight <= 0) {
+    throw new Error("Mermaid returned invalid image dimensions");
+  }
 
   const png = new Resvg(svg, {
-    fitTo: { mode: "width", value: 1600 },
+    fitTo: { mode: "zoom", value: Math.min(2400 / svgWidth, 6000 / svgHeight) },
     background: "#ffffff",
   }).render().asPng();
 
@@ -113,7 +140,7 @@ try {
   );
 
 
-    if (isSolidColor) {
+  if (isSolidColor) {
     const directory = await mkdtemp(
       path.join(tmpdir(), "tip-diagram-debug-"),
     );

@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Archive, Braces, FileInput, FileText, Upload } from 'lucide-react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { Archive, Braces, CircleAlert, CircleCheck, FileInput, FileText, Upload } from 'lucide-react'
 import { Button } from './ui/button'
 import { errorMessage, requirementsApi, type QTestUploadResult } from '../lib/requirements-api'
 
@@ -10,6 +10,7 @@ export function DocumentDownload({
   connectedProjectId,
   connectedModuleId,
   requirementCount,
+  connectionControls,
 }: {
   taskId: string
   automatically: boolean
@@ -17,6 +18,7 @@ export function DocumentDownload({
   connectedProjectId?: number | null
   connectedModuleId?: number | null
   requirementCount?: number
+  connectionControls?: ReactNode
 }) {
   const started = useRef<string | null>(null)
   const [failure, setFailure] = useState('')
@@ -40,38 +42,23 @@ export function DocumentDownload({
     if (operationInFlight.current || !reviewed || currentApiImport?.result?.success) return
     const project = connectedProjectId
     if (!project || !Number.isSafeInteger(project) || project <= 0) {
-      setApiImport({ scope: reviewKey, error: 'Connect qTest on the dashboard before importing.' })
+      setApiImport({ scope: reviewKey, error: 'Connect qTest before uploading requirements.' })
       return
     }
     const moduleId = connectedModuleId ?? null
     if (moduleId !== null && (!Number.isSafeInteger(moduleId) || moduleId <= 0)) {
-      setApiImport({ scope: reviewKey, error: 'Set a valid module ID on the dashboard, or leave it blank for the Requirements root.' })
+      setApiImport({ scope: reviewKey, error: 'Resolve a valid destination, or use the Requirements root.' })
       return
     }
     if (requirementCount === 0) {
       setApiImport({ scope: reviewKey, error: 'This report has no requirements to import.' })
       return
     }
-    const destination = moduleId === null ? 'Requirements root' : `module ${moduleId}`
-    if (!window.confirm(
-      `Create ${requirementCount ?? 'the reviewed'} requirements in qTest project ${project}, ${destination} via the API? `
-      + 'TIP will try to read and validate the project field definitions before creating records. '
-      + 'If field settings are forbidden (HTTP 403), approve mapping Status, Priority, Type, Application, and Testable '
-      + 'using exact field IDs and option values read from existing project requirements. '
-      + 'TIP will stop before creating records if a populated workbook value cannot be mapped unambiguously. '
-      + 'Blank Priority values are left unassigned; qTest may apply a default or reject creation if Priority is mandatory. '
-      + 'An APM-only Application value must identify one observed application option. '
-      + 'Other populated Excel values, including optional Sprint and Project Details, will be preserved in Description. '
-      + 'Observed values do not prove field writability or a complete schema; qTest may still reject additional required fields. '
-      + 'Check qTest for existing requirements before continuing. '
-      + 'Unmatched or read-only TIP metadata, including local requirement references, will be preserved in Description. '
-      + 'No browser automation is used. This does not grant Vera approval.',
-    )) return
     operationInFlight.current = true
     setUploadingApi(true)
     setApiImport({ scope: reviewKey })
     try {
-      const result = await requirementsApi.uploadQtest(taskId, project, moduleId, undefined, true, false, true)
+      const result = await requirementsApi.uploadQtest(taskId, project, moduleId, undefined, false, false, true, true)
       if (currentReviewKey.current === reviewKey) setApiImport({ scope: reviewKey, result })
     } catch (error: unknown) {
       if (currentReviewKey.current === reviewKey) setApiImport({ scope: reviewKey, error: errorMessage(error) })
@@ -134,48 +121,63 @@ export function DocumentDownload({
             <span className="mt-1 block text-xs text-muted-foreground">Workbook for qTest import</span></span>
         </a>
       </div>
-      <div className="rounded-xl border bg-background p-4 sm:p-5">
-        <h4 className="text-lg font-semibold">qTest</h4>
-        <p className="mt-2 break-words text-sm text-muted-foreground">
-          {connectedProjectId
-            ? `Project ${connectedProjectId} / Requirements / ${connectedModuleId ? `Module ${connectedModuleId}` : 'Project root'}`
-            : 'Connect qTest on the dashboard before importing.'}
-          {' '}If an import is interrupted, check qTest before retrying.
-        </p>
-        {requirementCount !== undefined && <p className="mt-2 text-sm">{requirementCount} requirements in the generated report</p>}
-        <label className="mt-4 flex items-start gap-3 rounded-lg border bg-card p-3 text-sm font-medium">
-          <input type="checkbox" className="mt-1 h-4 w-4 shrink-0" checked={reviewed} disabled={uploadingApi || !connectedProjectId}
+      <section className="space-y-6 border-t pt-6" aria-label="Upload generated requirements to qTest">
+        <h3 className="flex items-center gap-3 text-2xl font-semibold"><Upload className="h-6 w-6 text-primary" aria-hidden="true" />Upload to qTest</h3>
+        <div className={connectionControls ? 'qtest-publish-layout' : 'space-y-4'}>
+        {connectionControls && <fieldset disabled={uploadingApi} aria-label="qTest connection settings" className="qtest-connection-pane">
+          <h4 className="qtest-pane-title">Connection</h4>
+          {connectionControls}
+        </fieldset>}
+        <section aria-label="Review and upload requirements" className={connectionControls ? 'qtest-review-pane' : 'min-w-0 space-y-5'}>
+        {connectionControls && <h4 className="qtest-pane-title">Report review</h4>}
+        {requirementCount !== undefined && <p className="text-xl font-semibold">{requirementCount} {requirementCount === 1 ? 'requirement' : 'requirements'} in the generated report</p>}
+        {connectedProjectId ? <dl className="grid grid-cols-2 gap-4 border-y py-4 text-sm">
+          <div className="space-y-1"><dt className="text-muted-foreground">Project</dt><dd className="font-semibold tabular-nums">{connectedProjectId}</dd></div>
+          <div className="min-w-0 space-y-1"><dt className="text-muted-foreground">Destination</dt><dd className="break-words font-semibold">{connectedModuleId ? `Module ${connectedModuleId}` : 'Project root'}</dd></div>
+        </dl> : <p className="text-sm text-muted-foreground">No qTest project connected.</p>}
+        <label className="flex cursor-pointer items-start gap-3 py-2 text-base font-medium">
+          <input type="checkbox" className="mt-1 h-5 w-5 shrink-0 accent-primary" checked={reviewed} disabled={uploadingApi || !connectedProjectId}
             onChange={(event) => setReviewedReport(event.target.checked ? reviewKey : null)} />
           I have reviewed all requirements in this report.
         </label>
-        <p className="mt-2 text-xs text-muted-foreground">Vera approval remains subject to the authorized qTest/Vera workflow.</p>
-        <div role="group" aria-label="qTest API import" className="mt-4 space-y-3">
-          <Button type="button" className="h-auto min-h-10 gap-2 whitespace-normal"
+        <div role="group" aria-label="qTest API import" className="space-y-4">
+          <Button type="button" className="min-h-12 w-full gap-3 text-base"
             disabled={uploadingApi || !connectedProjectId || !reviewed || requirementCount === 0
               || Boolean(currentApiImport?.result?.success)}
             onClick={uploadViaApi}>
-            <Upload className="h-4 w-4" aria-hidden="true" />
-            {uploadingApi ? 'Importing via API...' : 'Import via qTest API'}
+            <Upload className="h-5 w-5 shrink-0" aria-hidden="true" />
+            {uploadingApi ? 'Uploading to qTest...' : 'Upload to qTest'}
           </Button>
+          <p className="text-xs text-muted-foreground">Vera approval remains subject to the authorized qTest/Vera workflow.</p>
+          {uploadingApi && currentApiImport && <div className="space-y-2">
+            <p className="text-sm text-muted-foreground" aria-live="polite">Uploading requirements to qTest...</p>
+            <div role="progressbar" aria-label="Uploading requirements to qTest"
+              aria-valuetext="Upload in progress" className="h-2 w-full overflow-hidden rounded-full bg-secondary">
+              <div className="qtest-upload-indicator h-full rounded-full bg-primary" />
+            </div>
+          </div>}
           {requirementCount === 0 && <p className="text-sm text-muted-foreground">This report has no requirements to import.</p>}
           {currentApiImport?.error && <p role="alert" className="break-words rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">
             {currentApiImport.error} Check qTest before retrying an interrupted request.
           </p>}
-          {currentApiImport?.result && <div className="space-y-2 text-sm" role={currentApiImport.result.success ? 'status' : 'alert'}>
-            <p>{currentApiImport.result.message}</p>
-            {currentApiImport.result.warnings?.map((warning, index) => <p role="note" key={index}>{warning}</p>)}
-            <p>
-              Created now: {currentApiImport.result.created.length}.
-              {' '}Previously imported: {currentApiImport.result.already_uploaded.length}.
-              {currentApiImport.result.remaining_requirements !== undefined && <> Remaining: {currentApiImport.result.remaining_requirements}.</>}
+          {currentApiImport?.result && <div className="space-y-4 text-sm" role={currentApiImport.result.success ? 'status' : 'alert'}>
+            <p className={`flex items-start gap-2 break-words font-medium ${currentApiImport.result.success ? 'text-emerald-700' : 'text-destructive'}`}>
+              {currentApiImport.result.success ? <CircleCheck className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+                : <CircleAlert className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />}
+              <span>{currentApiImport.result.message}</span>
             </p>
-            {currentApiImport.result.created.length > 0 && <p className="break-words">
-              Created qTest IDs: {currentApiImport.result.created.map((item) => `${item.requirement_id} → ${item.qtest_id}`).join(', ')}
-            </p>}
+            {currentApiImport.result.warnings?.filter((warning) => !warning.startsWith(
+              'Unmapped or read-only TIP metadata was omitted from qTest and remains in the workbook:',
+            )).filter((warning) => !currentApiImport.result?.success
+              || !(warning.startsWith('Field settings were denied (HTTP 403).')
+                || warning.startsWith('Priority was unspecified for ')))
+              .map((warning, index) => <p role="note" key={index}>{warning}</p>)}
             {!currentApiImport.result.success && <p>Check qTest before retrying; records may already have been created.</p>}
           </div>}
         </div>
-      </div>
+        </section>
+        </div>
+      </section>
     </section>
   )
 }

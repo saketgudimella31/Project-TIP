@@ -1,7 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { createFileRoute, Link } from '@tanstack/react-router'
-import { ArrowRight, LockKeyhole } from 'lucide-react'
-import { Card, CardContent } from '../components/ui/card'
+import { ArrowRight, Home, LockKeyhole } from 'lucide-react'
 import { Button } from '../components/ui/button'
 import { errorMessage, requirementsApi } from '../lib/requirements-api'
 import { platformApi } from '../lib/platform-api'
@@ -21,35 +20,29 @@ export function Dashboard() {
     queryFn: platformApi.health,
     refetchInterval: 10000,
   })
-  return <div className="space-y-6">
-    <header>
-      <h2 className="text-3xl font-bold">Dashboard</h2>
-      <p>Connect your tools, create requirements, and track your workspace.</p>
-    </header>
-    {health.isError && <p role="alert">{errorMessage(health.error)}</p>}
-    <div className="rounded-2xl border bg-accent p-6 text-foreground">
-      <p className="text-sm uppercase tracking-wide text-muted-foreground">Your requirements studio</p>
-      <h3 className="mt-2 text-2xl font-semibold">From source to review-ready requirements</h3>
-      <p className="mt-2 text-muted-foreground">Connect services, add evidence, choose a model, then review and publish.</p>
+  return <div className="page-frame space-y-6">
+    <header className="page-header items-center">
+      <div className="space-y-3">
+        <h2 className="page-title flex items-center gap-3"><Home className="h-7 w-7 shrink-0 text-primary" aria-hidden="true" />Dashboard</h2>
+        <p id="wizard-access-status" className="flex items-center gap-2 text-base text-muted-foreground" role="status">
+          <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${canOpenWizard ? 'bg-emerald-600' : 'bg-muted-foreground'}`} />
+          {connections.isError ? 'Connection status unavailable.' : connections.isPending
+            ? 'Checking AI Gateway connection...' : canOpenWizard ? 'AI Gateway verified.' : 'AI Gateway verification required.'}
+        </p>
+      </div>
       {canOpenWizard ? <Link to="/repositories" search={{ task: undefined }}
         aria-describedby="wizard-access-status"
-        className="mt-4 inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 font-semibold text-primary-foreground transition-colors hover:bg-primary/90">
-        Open requirements wizard<ArrowRight className="h-4 w-4" aria-hidden="true" />
-      </Link> : <Button type="button" disabled aria-describedby="wizard-access-status"
-        className="mt-4 h-auto gap-2 whitespace-normal">
-        <LockKeyhole className="h-4 w-4" aria-hidden="true" />Open requirements wizard
+        className="inline-flex min-h-13 items-center justify-center gap-3 rounded-md bg-primary px-6 py-3 text-center text-base font-semibold text-primary-foreground transition-colors hover:bg-primary/90">
+        Open requirements wizard<ArrowRight className="h-5 w-5 shrink-0" aria-hidden="true" />
+      </Link> : <Button type="button" disabled aria-describedby="wizard-access-status" className="min-h-13 gap-3 px-6 py-3 text-base">
+        <LockKeyhole className="h-5 w-5 shrink-0" aria-hidden="true" />Open requirements wizard
       </Button>}
-      <p id="wizard-access-status" className="mt-2 text-sm text-muted-foreground" role="status">
-        {connections.isError ? 'Connection status unavailable.' : connections.isPending
-          ? 'Checking AI Gateway connection...' : canOpenWizard ? 'AI Gateway verified.' : 'AI Gateway verification required.'}
-      </p>
-    </div>
+    </header>
+    {health.isError && <p role="alert">{errorMessage(health.error)}</p>}
     <ConnectionSettings />
-    <Card>
-      <CardContent className="flex flex-wrap justify-between gap-2 p-6 text-sm">
-        <span>Version: {health.data?.version ?? 'Not available'}</span>
-        <span>Last updated: {health.dataUpdatedAt ? new Date(health.dataUpdatedAt).toLocaleString() : 'Waiting for backend'}</span>
-      </CardContent>
-    </Card>
+    <footer className="flex flex-wrap justify-between gap-3 border-t pt-5 text-xs tabular-nums text-muted-foreground">
+      <span>Version: {health.data?.version ?? 'Not available'}</span>
+      <span>Last updated: {health.dataUpdatedAt ? new Date(health.dataUpdatedAt).toLocaleString() : 'Waiting for backend'}</span>
+    </footer>
   </div>
 }

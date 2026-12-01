@@ -1,20 +1,32 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { AxiosHeaders } from 'axios'
 import { afterEach, expect, it, vi } from 'vitest'
-import { RequirementList, RequirementsPanel } from './requirements'
-import { requirementsApi, type Configuration, type Requirement } from '../lib/requirements-api'
+import { AnalysisResults, RequirementList, RequirementsPanel } from './requirements'
+import { requirementsApi, type AnalysisTask, type Configuration, type ConnectionStatus, type Requirement } from '../lib/requirements-api'
 
 afterEach(() => vi.restoreAllMocks())
 
-function wizard(connected = true, taskId?: string) {
+const generatedRequirement: Requirement = {
+  id: 'FR-001', requirement: 'Display the order status', acceptanceCriterion: 'The current status is shown',
+  priority: null, requirementOrigin: ['JIRA_USER_STORY'], sourceEvidence: [],
+  implementationEvidenceStatus: 'IMPLEMENTATION_NOT_EVIDENCED', evidenceStatus: 'PARTIALLY_EVIDENCED',
+  validationNotes: '',
+}
+
+function taskResponse(data: AnalysisTask): Awaited<ReturnType<typeof requirementsApi.task>> {
+  return { data, status: 200, statusText: 'OK', headers: {}, config: { headers: new AxiosHeaders() } }
+}
+
+function wizard(connected = true, taskId?: string, qtestProjectId: number | null = null,
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
   vi.spyOn(requirementsApi, 'configuration').mockResolvedValue({ data: {
     gateway_configured: true, gateway_auth_configured: connected, persistence_configured: true,
     jira_configured: true, server_directories_enabled: true, max_files: 500, max_upload_bytes: 100000,
   } as Configuration } as Awaited<ReturnType<typeof requirementsApi.configuration>>)
   vi.spyOn(requirementsApi, 'connections').mockResolvedValue({
     gateway_connected: connected, gateway_configured: true, jira_configured: true, jira_connected: false,
-    qtest_connected: false, qtest_configured: true, qtest_project_id: null,
+    qtest_connected: qtestProjectId !== null, qtest_configured: true, qtest_project_id: qtestProjectId,
     require_connection_sessions: true, jira_auth_method: 'auto',
   })
   vi.spyOn(requirementsApi, 'modelProfiles').mockResolvedValue([
@@ -30,17 +42,125 @@ function wizard(connected = true, taskId?: string) {
     statusText: 'OK', headers: {}, config: { headers: new AxiosHeaders() } })
   vi.spyOn(requirementsApi, 'submit').mockResolvedValue({ data: { task_id: 'new-task' } } as Awaited<ReturnType<typeof requirementsApi.submit>>)
   const onTaskChange = vi.fn()
-  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-    <RequirementsPanel taskId={taskId} onTaskChange={onTaskChange} />
+  render(<QueryClientProvider client={queryClient}>
+    {taskId ? <AnalysisResults taskId={taskId} onNewAnalysis={onTaskChange} />
+      : <RequirementsPanel onTaskChange={onTaskChange} />}
   </QueryClientProvider>)
   return onTaskChange
 }
 
 const next = () => fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
 
-it('gives optional analysis guidance its own input area and character count', () => {
+async function selectModel(model = 'configured-a') {
+  await screen.findByRole('option', { name: model })
+  fireEvent.change(screen.getByLabelText('Model'), { target: { value: model } })
+}
+
+function reviewInputs() {
+  next()
+  fireEvent.change(screen.getByLabelText('Design documents'), { target: { files: [new File(['Design'], 'design.txt')] } })
+  next()
+}
+
+it('does not load or display the saved-analysis panel', async () => {
+  const clear = vi.spyOn(requirementsApi, 'clearAnalysisHistory')
+  wizard()
+  await screen.findByRole('option', { name: 'configured-a', hidden: true })
+  expect(screen.queryByText(/Previous analyses|No previous analyses|Clear analysis history/i)).toBeNull()
+  expect(requirementsApi.tasks).not.toHaveBeenCalled()
+  expect(clear).not.toHaveBeenCalled()
+})
+
+it('loads and refreshes searchable qTest names even when a duplicate has no unique option ID', async () => {
+  const label = 'APM0001453|ERESXPRESS|ACH'
+  const lookup = vi.spyOn(requirementsApi, 'qtestApplications').mockResolvedValue({
+    project_id: 232, field_id: 299, applications: [
+      { label, value: null }, { label: 'APM0001144|FSAMS|DOMESTIC', value: '72' },
+    ],
+  })
+  wizard(true, undefined, 232)
+  expect(await screen.findByText('2 active qTest applications')).toBeVisible()
+  expect(lookup).toHaveBeenCalledExactlyOnceWith(232, expect.any(AbortSignal))
+  const input = screen.getByLabelText('Target application')
+  expect(input).toHaveAttribute('list', 'qtest-applications')
+  fireEvent.change(input, { target: { value: 'eresx' } })
+  const suggestions = document.querySelectorAll('#qtest-applications option')
+  expect(Array.from(suggestions).map((option) => option.getAttribute('value'))).toEqual([label])
+  fireEvent.change(input, { target: { value: label } })
+  expect(input).toHaveValue(label)
+  lookup.mockResolvedValue({ project_id: 232, field_id: 299, applications: [{ label, value: '71' }] })
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh qTest applications' }))
+  expect(await screen.findByText('1 active qTest application')).toBeVisible()
+  expect(lookup).toHaveBeenCalledTimes(2)
+  expect(input).toHaveValue(label)
+})
+
+it('keeps manual entry available when application discovery fails', async () => {
+  vi.spyOn(requirementsApi, 'qtestApplications').mockRejectedValue(new Error('qTest application lookup returned HTTP 403.'))
+  wizard(true, undefined, 232)
+  const input = screen.getByLabelText('Target application')
+  fireEvent.change(input, { target: { value: 'Manual application' } })
+  expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 403')
+  expect(input).toHaveValue('Manual application')
+  expect(screen.getByRole('button', { name: 'Refresh qTest applications' })).toBeEnabled()
+  expect(document.querySelectorAll('#qtest-applications option')).toHaveLength(0)
+})
+
+it.each([232, 233])('discards cached names when reconnecting to project %s', async (projectId) => {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const lookup = vi.spyOn(requirementsApi, 'qtestApplications').mockResolvedValueOnce({
+    project_id: 232, field_id: 299, applications: [{ label: 'Old application', value: '1' }],
+  })
+  wizard(true, undefined, 232, queryClient)
+  expect(await screen.findByText('1 active qTest application')).toBeVisible()
+  let finish!: (value: Awaited<ReturnType<typeof requirementsApi.qtestApplications>>) => void
+  lookup.mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+  await act(async () => {
+    queryClient.setQueryData<ConnectionStatus>(['connections'], (previous) => ({
+      ...previous!, qtest_project_id: projectId, qtest_connection_revision: 2,
+    }))
+  })
+  expect(await screen.findByText('Loading qTest applications...')).toBeVisible()
+  expect(document.querySelectorAll('#qtest-applications option')).toHaveLength(0)
+  await act(async () => finish({
+    project_id: projectId, field_id: 300, applications: [{ label: 'New application', value: '2' }],
+  }))
+  expect(await screen.findByText('1 active qTest application')).toBeVisible()
+  expect(document.querySelector('#qtest-applications option')).toHaveAttribute('value', 'New application')
+  expect(lookup).toHaveBeenLastCalledWith(projectId, expect.any(AbortSignal))
+})
+
+it('hides previously loaded application names when refresh fails', async () => {
+  const lookup = vi.spyOn(requirementsApi, 'qtestApplications').mockResolvedValue({
+    project_id: 232, field_id: 299, applications: [{ label: 'Old application', value: '1' }],
+  })
+  wizard(true, undefined, 232)
+  expect(await screen.findByText('1 active qTest application')).toBeVisible()
+  lookup.mockRejectedValue(new Error('qTest application lookup returned HTTP 403.'))
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh qTest applications' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 403')
+  expect(document.querySelectorAll('#qtest-applications option')).toHaveLength(0)
+})
+
+it('does not request application names without a qTest connection', () => {
+  const lookup = vi.spyOn(requirementsApi, 'qtestApplications')
+  wizard()
+  expect(lookup).not.toHaveBeenCalled()
+  expect(screen.getByLabelText('Target application')).not.toHaveAttribute('list')
+  expect(screen.queryByRole('button', { name: 'Refresh qTest applications' })).toBeNull()
+})
+
+it('does not show the qTest name reminder for the target application', () => {
+  wizard()
+  const reminder = 'If you plan to upload requirements to qTest, make sure the target application name exactly matches an Application name supported by qTest.'
+  expect(screen.queryByText(reminder)).not.toBeInTheDocument()
+  expect(screen.getByLabelText('Target application')).not.toHaveAttribute('aria-describedby')
+})
+
+it('gives optional analysis guidance its own input area and character count', async () => {
   wizard()
   fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
+  await selectModel()
   next()
   const guidance = screen.getByRole('region', { name: 'Analysis guidance' })
   const prompt = within(guidance).getByLabelText('Enter your prompt to guide the analysis process')
@@ -68,18 +188,22 @@ it('shows failed analysis details without duplicate status text or an active pro
 })
 
 it('keeps downloads and status without displaying generated report content', async () => {
-  vi.spyOn(requirementsApi, 'task').mockResolvedValue({ data: {
+  vi.spyOn(requirementsApi, 'task').mockResolvedValue(taskResponse({
     task_id: 'completed-task', status: 'success', message: 'Completed', progress: 100,
     created_at: '2026-11-26T00:00:00Z',
     result: { analysis: {
+      status: 'SUCCESS', schemaVersion: '2.0', limitations: [],
       documentTitle: 'Private generated report title', executiveSummary: 'Private executive summary',
       warnings: ['Private report warning'], evidenceConflicts: ['Private evidence conflict'],
-      highLevelRequirements: [{ id: 'HLR-001', requirement: 'Private generated requirement', sourceEvidence: [] }],
+      highLevelRequirements: [{ ...generatedRequirement, requirement: 'Private generated requirement' }],
       nonFunctionalRequirements: [], validationStatement: 'Private validation statement',
     } },
-  } } as Awaited<ReturnType<typeof requirementsApi.task>>)
+  }))
   const upload = vi.spyOn(requirementsApi, 'uploadQtest')
   wizard(true, 'completed-task')
+  expect(screen.getByRole('heading', { name: 'Analysis results' })).toBeVisible()
+  expect(screen.queryByLabelText('Target application')).toBeNull()
+  expect(screen.queryByLabelText('Model')).toBeNull()
   expect(await screen.findByRole('link', { name: /Final requirements DOCX/ })).toBeVisible()
   expect(screen.getByRole('link', { name: /qTest requirements XLSX/ })).toBeVisible()
   expect(screen.getByRole('link', { name: /Canonical requirements JSON/ })).toBeVisible()
@@ -92,19 +216,70 @@ it('keeps downloads and status without displaying generated report content', asy
   expect(upload).not.toHaveBeenCalled()
 })
 
+it('connects qTest and uploads reviewed requirements from the separate results page', async () => {
+  vi.spyOn(requirementsApi, 'task').mockResolvedValue(taskResponse({
+    task_id: 'ready-task', status: 'success', progress: 100, message: 'Completed', created_at: '2026-12-01T00:00:00Z',
+    result: {
+      analysis: {
+        status: 'SUCCESS', schemaVersion: '2.0', documentTitle: 'Payments', executiveSummary: 'Order status',
+        highLevelRequirements: [generatedRequirement], nonFunctionalRequirements: [],
+        evidenceConflicts: [], limitations: [], warnings: [], validationStatement: 'Human review required',
+      },
+      canonical: {
+        project: { projectName: 'Payments', analysisMode: 'DOCUMENTS', implementationVerified: 'NO' },
+        analysisSummary: { parentRequirements: 1, childRequirements: 0, totalRequirements: 1 },
+      },
+    },
+  }))
+  const connected: ConnectionStatus = {
+    gateway_connected: true, gateway_configured: true, jira_connected: false, jira_configured: true,
+    jira_auth_method: 'auto', qtest_connected: true, qtest_configured: true,
+    qtest_project_id: 7, qtest_module_id: null, require_connection_sessions: true,
+  }
+  vi.spyOn(requirementsApi, 'connectQtest').mockImplementation(async () => {
+    vi.mocked(requirementsApi.connections).mockResolvedValue(connected)
+    return connected
+  })
+  const upload = vi.spyOn(requirementsApi, 'uploadQtest').mockResolvedValue({
+    success: true, message: 'Requirement uploaded.', created: [{ requirement_id: 'FR-001', qtest_id: '12' }],
+    already_uploaded: [], remaining_requirements: 0,
+  })
+  const newAnalysis = wizard(true, 'ready-task')
+  expect(await screen.findByText('1 requirement in the generated report')).toBeVisible()
+  const review = screen.getByRole('checkbox', { name: 'I have reviewed all requirements in this report.' })
+  expect(review).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Upload to qTest' })).toBeDisabled()
+  fireEvent.change(screen.getByLabelText('qTest project ID'), { target: { value: '7' } })
+  fireEvent.change(screen.getByLabelText('qTest API token'), { target: { value: 'private-token' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Verify and connect' }))
+  await waitFor(() => expect(review).toBeEnabled())
+  expect(screen.getByRole('button', { name: 'Upload to qTest' })).toBeDisabled()
+  fireEvent.click(review)
+  fireEvent.click(screen.getByRole('button', { name: 'Upload to qTest' }))
+  await waitFor(() => expect(upload).toHaveBeenCalledExactlyOnceWith('ready-task', 7, null, undefined, false, false, true, true))
+  expect(await screen.findByText('Requirement uploaded.')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'New analysis' }))
+  expect(newAnalysis).toHaveBeenCalledOnce()
+  expect(screen.queryByLabelText('Model')).toBeNull()
+})
+
 async function openModelSettings() {
   wizard()
   fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Private application' } })
-  next()
-  fireEvent.change(screen.getByLabelText('Design documents'), { target: { files: [new File(['private'], 'private.txt')] } })
-  next()
-  await screen.findByRole('option', { name: 'configured-a' })
-  fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'configured-a' } })
+  await selectModel()
 }
 
 it('shows only basic model controls without an advanced section or another gateway check', async () => {
   const authenticate = vi.spyOn(requirementsApi, 'connectGateway')
   await openModelSettings()
+  expect(screen.getByRole('heading', { name: /Step 1 of 3/ })).toBeInTheDocument()
+  expect(screen.getByRole('region', { name: 'Application and analysis scope' })).toBeVisible()
+  expect(screen.getByRole('region', { name: 'Model settings' })).toBeVisible()
+  expect(screen.getByLabelText(/Project ID for draft memories/)).toBeVisible()
+  expect(screen.getByLabelText(/Project ID for draft memories/).closest('details')).toBeNull()
+  expect(screen.queryByRole('heading', { name: 'Draft memories (optional)' })).toBeNull()
+  expect(screen.getByLabelText('Target application')).toBeVisible()
+  expect(screen.getByLabelText('Model')).toBeVisible()
   expect(screen.getAllByLabelText('Model')).toHaveLength(1)
   expect(screen.queryByLabelText('App consumer key')).toBeNull()
   expect(screen.getByLabelText('Temperature')).toBeVisible()
@@ -141,6 +316,12 @@ it('validates each step, preserves inputs on Back, reviews and submits one model
   expect(screen.getByRole('alert')).toHaveTextContent('Enter the target application')
   fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
   fireEvent.change(screen.getByLabelText(/Project ID for draft memories/), { target: { value: 'draft-project' } })
+  await selectModel()
+  fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: '1.5' } })
+  next()
+  expect(screen.getByRole('alert')).toHaveTextContent('configured range')
+  fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'configured-b' } })
+  expect(screen.getByLabelText('Temperature')).toBeDisabled()
   next()
   next()
   expect(screen.getByRole('alert')).toHaveTextContent('Provide source code')
@@ -152,18 +333,10 @@ it('validates each step, preserves inputs on Back, reviews and submits one model
   expect(screen.getByLabelText('Enter your prompt to guide the analysis process')).toHaveValue('Explain payment flows')
   expect(screen.getByRole('list', { name: 'Design documents files' })).toHaveTextContent('design.txt')
   next()
-  await screen.findByRole('option', { name: 'configured-a' })
-  fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'configured-a' } })
-  fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: '1.5' } })
-  next()
-  expect(screen.getByRole('alert')).toHaveTextContent('configured range')
-  fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'configured-b' } })
-  expect(screen.getByLabelText('Temperature')).toBeDisabled()
-  next()
-  expect(screen.getByRole('heading', { name: /Step 4 of 4/ })).toHaveFocus()
+  expect(screen.getByRole('heading', { name: /Step 3 of 3/ })).toHaveFocus()
   expect(screen.getAllByText('Explain payment flows').find((element) => element.tagName === 'DD')).toBeVisible()
   fireEvent.click(screen.getByRole('button', { name: 'Generate requirements' }))
-  await waitFor(() => expect(onTaskChange).toHaveBeenCalledWith('new-task'))
+  await waitFor(() => expect(onTaskChange).toHaveBeenCalledWith('new-task', true))
   expect(requirementsApi.submit).toHaveBeenCalledWith(expect.objectContaining({
     target_application: 'Payments', memory_project_id: 'draft-project',
     model: 'configured-b', temperature: undefined, focus: 'Explain payment flows',
@@ -173,11 +346,7 @@ it('validates each step, preserves inputs on Back, reviews and submits one model
 it('validates, reviews, and submits basic settings without advanced overrides', async () => {
   wizard()
   fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
-  next()
-  fireEvent.change(screen.getByLabelText('Design documents'), { target: { files: [new File(['Design'], 'design.txt')] } })
-  next()
-  await screen.findByRole('option', { name: 'configured-a' })
-  fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'configured-a' } })
+  await selectModel()
   expect(screen.getByLabelText('Maximum output tokens')).toHaveValue(2000)
   expect(screen.getByLabelText('Temperature')).toHaveValue(0.25)
   fireEvent.change(screen.getByLabelText('Maximum output tokens'), { target: { value: '2001' } })
@@ -185,11 +354,13 @@ it('validates, reviews, and submits basic settings without advanced overrides', 
   expect(screen.getByRole('alert')).toHaveTextContent('output cap')
   fireEvent.change(screen.getByLabelText('Maximum output tokens'), { target: { value: '1500' } })
   fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: '0.3' } })
-  next()
+  reviewInputs()
   expect(screen.getByText('1,500')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Back' }))
   fireEvent.click(screen.getByRole('button', { name: 'Back' }))
   expect(screen.getByLabelText('Temperature')).toHaveValue(0.3)
   expect(screen.getByLabelText('Maximum output tokens')).toHaveValue(1500)
+  next()
   next()
   fireEvent.click(screen.getByRole('button', { name: 'Generate requirements' }))
   await waitFor(() => expect(requirementsApi.submit).toHaveBeenCalledWith(expect.objectContaining({
@@ -207,17 +378,15 @@ it.each([
 ])('preserves explicit manual values through review and submission: %j', async (parameters) => {
   wizard()
   fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
-  next()
-  fireEvent.change(screen.getByLabelText('Design documents'), { target: { files: [new File(['Design'], 'design.txt')] } })
-  next()
-  await screen.findByRole('option', { name: 'configured-b' })
-  fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'configured-b' } })
+  await selectModel('configured-b')
   fireEvent.click(screen.getByLabelText('Manual temperature override'))
   fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: String(parameters.temperature) } })
   fireEvent.change(screen.getByLabelText('Maximum output tokens'), { target: { value: '950' } })
-  next()
+  reviewInputs()
+  fireEvent.click(screen.getByRole('button', { name: 'Back' }))
   fireEvent.click(screen.getByRole('button', { name: 'Back' }))
   expect(screen.getByLabelText('Temperature')).toHaveValue(parameters.temperature)
+  next()
   next()
   fireEvent.click(screen.getByRole('button', { name: 'Generate requirements' }))
   await waitFor(() => expect(requirementsApi.submit).toHaveBeenCalledWith(expect.objectContaining({
@@ -229,11 +398,7 @@ it.each([
 it('resets overrides and clears model-specific values when switching models', async () => {
   wizard()
   fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
-  next()
-  fireEvent.change(screen.getByLabelText('Design documents'), { target: { files: [new File(['Design'], 'design.txt')] } })
-  next()
-  await screen.findByRole('option', { name: 'configured-a' })
-  fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'configured-a' } })
+  await selectModel()
   fireEvent.change(screen.getByLabelText('Maximum output tokens'), { target: { value: '1500' } })
   fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: '0.4' } })
   fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'configured-b' } })
@@ -241,7 +406,7 @@ it('resets overrides and clears model-specific values when switching models', as
   expect(screen.getByLabelText('Temperature')).toHaveValue(null)
   expect(screen.getByLabelText('Maximum output tokens')).toHaveValue(1000)
   fireEvent.click(screen.getByRole('button', { name: 'Reset model settings' }))
-  next()
+  reviewInputs()
   fireEvent.click(screen.getByRole('button', { name: 'Generate requirements' }))
   await waitFor(() => expect(requirementsApi.submit).toHaveBeenCalledWith(expect.objectContaining({
     model: 'configured-b', temperature: undefined, max_output_tokens: undefined,
@@ -251,20 +416,18 @@ it('resets overrides and clears model-specific values when switching models', as
 it('unlocks manual temperature and submits its entered value only after opt-in', async () => {
   wizard()
   fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
-  next()
-  fireEvent.change(screen.getByLabelText('Design documents'), { target: { files: [new File(['Design'], 'design.txt')] } })
-  next()
-  await screen.findByRole('option', { name: 'configured-b' })
-  fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'configured-b' } })
+  await selectModel('configured-b')
   expect(screen.getByLabelText('Temperature')).toBeDisabled()
   fireEvent.click(screen.getByLabelText('Manual temperature override'))
   expect(screen.getByLabelText('Temperature')).toBeEnabled()
   fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: '0.4' } })
-  next()
+  reviewInputs()
   expect(screen.getByText('Manual temperature override; gateway support unverified')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Back' }))
   fireEvent.click(screen.getByRole('button', { name: 'Back' }))
   expect(screen.getByLabelText('Temperature')).toHaveValue(0.4)
   expect(screen.getByLabelText('Manual temperature override')).toBeChecked()
+  next()
   next()
   fireEvent.click(screen.getByRole('button', { name: 'Generate requirements' }))
   await waitFor(() => expect(requirementsApi.submit).toHaveBeenCalledWith(expect.objectContaining({
@@ -275,11 +438,7 @@ it('unlocks manual temperature and submits its entered value only after opt-in',
 it('clears unverified values when manual overrides are disabled, reset, or switched to another model', async () => {
   wizard()
   fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
-  next()
-  fireEvent.change(screen.getByLabelText('Design documents'), { target: { files: [new File(['Design'], 'design.txt')] } })
-  next()
-  await screen.findByRole('option', { name: 'configured-b' })
-  fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'configured-b' } })
+  await selectModel('configured-b')
   for (const action of ['disable', 'reset', 'switch']) {
     fireEvent.click(screen.getByLabelText('Manual temperature override'))
     fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: '0.4' } })
@@ -295,9 +454,10 @@ it('clears unverified values when manual overrides are disabled, reset, or switc
   }
 })
 
-it('keeps the prompt for files, folders, ZIPs, repositories and local directories; Jira keys require a session', async () => {
+it('keeps the prompt for all sources and requires authentication before fetching Jira evidence', async () => {
   wizard()
   fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
+  await selectModel()
   next()
   const prompt = screen.getByLabelText('Enter your prompt to guide the analysis process')
   fireEvent.change(prompt, { target: { value: 'Analyze all behavior' } })
@@ -311,20 +471,88 @@ it('keeps the prompt for files, folders, ZIPs, repositories and local directorie
     expect(prompt).toHaveValue('Analyze all behavior')
     expect(prompt).toBeVisible()
   }
-  fireEvent.change(screen.getByLabelText('Jira story keys (optional)'), { target: { value: 'TIP-123' } })
+  fireEvent.click(screen.getByRole('radio', { name: 'Jira account' }))
+  fireEvent.change(screen.getByLabelText('Jira issue keys'), { target: { value: 'TIP-123' } })
+  expect(screen.getByRole('button', { name: 'Fetch stories' })).toBeDisabled()
   next()
-  expect(screen.getByRole('alert')).toHaveTextContent('Verify and connect Jira')
+  expect(screen.getByRole('alert')).toHaveTextContent('Provide source code, supporting evidence, or both')
   expect(requirementsApi.submit).not.toHaveBeenCalled()
 })
 
-it('requires a verified gateway before progressing past model settings', async () => {
+it('authenticates Jira for evidence and reserves qTest for uploading the result', async () => {
+  const connected: ConnectionStatus = {
+    gateway_connected: true, gateway_configured: true, jira_connected: true, jira_configured: true,
+    jira_auth_method: 'auto', qtest_connected: false, qtest_configured: true,
+    qtest_project_id: null, require_connection_sessions: true,
+  }
+  const connect = vi.spyOn(requirementsApi, 'connectJira').mockImplementation(async () => {
+    vi.mocked(requirementsApi.connections).mockResolvedValue(connected)
+    return connected
+  })
+  const filename = 'jira-TIP-123.json'
+  const fetch = vi.spyOn(requirementsApi, 'fetchJiraEvidence')
+    .mockResolvedValue({ files: [{ name: filename, content: 'Imported source evidence' }] })
+  const upload = vi.spyOn(requirementsApi, 'uploadQtest')
+  wizard()
+  fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
+  await selectModel()
+  next()
+  expect(screen.queryByRole('option', { name: 'qTest account' })).toBeNull()
+  fireEvent.click(screen.getByRole('radio', { name: 'Jira account' }))
+  expect(screen.queryByLabelText('qTest API token')).toBeNull()
+  fireEvent.change(screen.getByLabelText('Jira API token or personal access token'),
+    { target: { value: 'private-token' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Verify and connect' }))
+  await waitFor(() => expect(connect).toHaveBeenCalledTimes(1))
+  fireEvent.change(screen.getByLabelText('Jira issue keys'), { target: { value: 'TIP-123, TIP-123' } })
+  const button = screen.getByRole('button', { name: 'Fetch stories' })
+  await waitFor(() => expect(button).toBeEnabled())
+  fireEvent.click(button)
+  await waitFor(() => expect(screen.getByRole('list', { name: 'Jira stories files' })).toHaveTextContent(filename))
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(['TIP-123'])
+  next()
+  expect(screen.getByRole('heading', { name: /Step 3 of 3/ })).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Generate requirements' }))
+  await waitFor(() => expect(requirementsApi.submit).toHaveBeenCalledWith(expect.objectContaining({ jira_issue_keys: [] }),
+    expect.objectContaining({ story_files: [expect.any(File)] })))
+  expect(upload).not.toHaveBeenCalled()
+})
+
+it('offers local upload or Jira account under Jira stories without hiding other evidence', async () => {
+  const fetch = vi.spyOn(requirementsApi, 'fetchJiraEvidence')
+  const connect = vi.spyOn(requirementsApi, 'connectJira')
+  wizard()
+  fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
+  await selectModel()
+  next()
+  const choices = screen.getByRole('radiogroup', { name: 'Jira story source' })
+  expect(within(choices).getAllByRole('radio')).toHaveLength(2)
+  expect(within(choices).getByRole('radio', { name: 'Local upload' })).toBeChecked()
+  expect(screen.queryByLabelText('Evidence source')).toBeNull()
+  expect(screen.getByLabelText('Jira stories')).toHaveAttribute('accept', '.json,.txt,.md')
+  const story = new File(['Local story evidence'], 'local-story.md', { type: 'text/markdown' })
+  fireEvent.change(screen.getByLabelText('Jira stories'), { target: { files: [story] } })
+  fireEvent.click(within(choices).getByRole('radio', { name: 'Jira account' }))
+  expect(screen.getByLabelText('Jira API token or personal access token')).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Upload designs' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Upload requirements' })).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Upload stories' })).toBeNull()
+  expect(screen.getByRole('list', { name: 'Jira stories files' })).toHaveTextContent('local-story.md')
+  fireEvent.click(within(choices).getByRole('radio', { name: 'Local upload' }))
+  expect(screen.getByRole('button', { name: 'Upload stories' })).toBeVisible()
+  expect(screen.queryByLabelText('Jira API token or personal access token')).toBeNull()
+  next()
+  fireEvent.click(screen.getByRole('button', { name: 'Generate requirements' }))
+  await waitFor(() => expect(requirementsApi.submit).toHaveBeenCalledWith(expect.anything(),
+    expect.objectContaining({ story_files: [story] })))
+  expect(fetch).not.toHaveBeenCalled()
+  expect(connect).not.toHaveBeenCalled()
+})
+
+it('requires a verified gateway before leaving application and scope', async () => {
   wizard(false)
   fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
-  next()
-  fireEvent.change(screen.getByLabelText('Design documents'), { target: { files: [new File(['Design'], 'design.txt')] } })
-  next()
-  await screen.findByRole('option', { name: 'configured-a' })
-  fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'configured-a' } })
+  await selectModel()
   next()
   expect(screen.getAllByRole('alert').some((alert) => alert.textContent?.includes('Verify and connect AI Gateway'))).toBe(true)
   expect(requirementsApi.submit).not.toHaveBeenCalled()

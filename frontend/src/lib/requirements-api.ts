@@ -53,10 +53,21 @@ export interface ConnectionStatus {
   qtest_configured: boolean
   qtest_project_id: number | null
   qtest_module_id?: number | null
+  qtest_connection_revision?: number
   jira_connected: boolean
   jira_configured: boolean
   jira_auth_method: 'auto' | 'basic' | 'bearer'
   require_connection_sessions: boolean
+}
+
+export interface QTestApplications {
+  project_id: number
+  field_id: number
+  applications: { label: string; value: string | null }[]
+}
+
+export interface EvidenceImport {
+  files: { name: string; content: string }[]
 }
 
 export interface QTestModuleResult {
@@ -245,16 +256,24 @@ export const requirementsApi = {
   connectJira: async (email: string, token: string) => (
     await requirementsClient.post<ConnectionStatus>('/connections/jira', { email, token })
   ).data,
+  fetchJiraEvidence: async (issue_keys: string[]) => (
+    await requirementsClient.post<EvidenceImport>('/connections/jira/evidence', { issue_keys }, { timeout: 0 })
+  ).data,
+  qtestApplications: async (project_id: number, signal?: AbortSignal) => (
+    await requirementsClient.get<QTestApplications>('/connections/qtest/applications',
+      { params: { project_id }, timeout: 0, signal })
+  ).data,
   disconnect: async (service: 'gateway' | 'qtest' | 'jira') => (
     await requirementsClient.delete<ConnectionStatus>(`/connections/${service}`)
   ).data,
   modelProfiles: async () => (await requirementsClient.get<{ models: ModelProfile[] }>('/models')).data.models,
-  uploadQtest: async (taskId: string, project_id: number, module_id?: number | null, field_mapping?: Record<string, unknown>, preserve_unmapped = false, allow_project_defaults = false, allow_observed_fields = false) => (
+  uploadQtest: async (taskId: string, project_id: number, module_id?: number | null, field_mapping?: Record<string, unknown>, preserve_unmapped = false, allow_project_defaults = false, allow_observed_fields = false, omit_unmapped = false) => (
     await requirementsClient.post<QTestUploadResult>(`/tasks/${taskId}/qtest-upload`,
       { project_id, module_id, confirmed: true, ...(field_mapping ? { field_mapping } : {}),
         ...(preserve_unmapped ? { preserve_unmapped: true } : {}),
         ...(allow_project_defaults ? { allow_project_defaults: true } : {}),
-        ...(allow_observed_fields ? { allow_observed_fields: true } : {}) }, { timeout: 0 })
+        ...(allow_observed_fields ? { allow_observed_fields: true } : {}),
+        ...(omit_unmapped ? { omit_unmapped: true } : {}) }, { timeout: 0 })
   ).data,
   openQtestBrowser: async (project_id: number) => (
     await requirementsClient.post<{ message: string }>('/connections/qtest/browser', { project_id }, { timeout: 90_000 })

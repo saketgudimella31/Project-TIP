@@ -13,10 +13,10 @@ import httpx
 from pydantic import ValidationError
 
 from .config import Settings
+from .consolidation import consolidate_analysis
 from .batching import AnalysisAccumulator, iter_artifact_batches
 from .documents import (
     DocumentBundle,
-    create_business_document,
     create_document,
     ensure_source_component_diagram,
     render_generated_diagrams,
@@ -819,17 +819,34 @@ class TaskManager:
             )
         if options.focus:
             result.analysisScope.scopeDescription += f" Analysis focus: {options.focus}"
+        self.progress(task_id, 77, "Consolidating requirements and review items across the final scope")
+        self.gateway_slots.acquire(lambda: self.check(task_id))
+        consolidation_succeeded = False
+        try:
+            self.check(task_id)
+
+            def complete_consolidation(system: str, payload: dict, *, max_output_tokens: int) -> dict:
+                self.check(task_id)
+                request_count_holder[0] += 1
+                return gateway.complete_json(system, payload, max_output_tokens=max_output_tokens)
+
+            result, consolidation_audit = consolidate_analysis(
+                result, complete_consolidation, output_cap=settings.model_output_token_reserve,
+            )
+            consolidation_succeeded = True
+        finally:
+            self.gateway_slots.release(success=consolidation_succeeded)
+        self.check(task_id)
         self.progress(
-            task_id, 80, "Rendering UML locally and generating both Word documents",
+            task_id, 80, "Rendering UML locally and generating the consolidated Word document",
         )
         rendered_diagrams = render_generated_diagrams(result) 
         canonical = canonical_requirements(result)
         document = create_final_document(result, canonical, rendered_diagrams)
-        business_document = create_business_document(result, rendered_diagrams)
         canonical_json = canonical_json_bytes(canonical)
         qtest_xlsx = create_qtest_workbook(canonical)
-        outputs = DocumentBundle(
-            technical=document, business=business_document,
+        outputs = OutputBundle(
+            document=document,
             canonical_json=canonical_json, qtest_xlsx=qtest_xlsx,
         )   
         self.check(task_id)
@@ -840,6 +857,7 @@ class TaskManager:
         )
         return {
             "analysis": result.model_dump(),
+            "consolidation_audit": consolidation_audit,
             "memory_project_id": options.memory_project_id,
             "canonical": canonical,
             "files_processed": extractor.file_count,
@@ -856,7 +874,6 @@ class TaskManager:
                 "tokenCounting": "UTF-8 byte upper bound plus framing allowance",
             },
             "document_url": f"/api/v1/tasks/{task_id}/document",
-            "business_document_url": f"/api/v1/tasks/{task_id}/business-document",
             "json_url": f"/api/v1/tasks/{task_id}/analysis",
             "rag_scope": f"analysis:{task_id}",
         },outputs

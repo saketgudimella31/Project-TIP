@@ -13,6 +13,7 @@ class ModelProfile(BaseModel):
     request_model: str | None = Field(default=None, min_length=1, max_length=200)
     input_token_budget: int = Field(ge=1)
     output_token_reserve: int = Field(ge=1)
+    output_token_parameter: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
     context_token_limit: int = Field(ge=2)
     supports_temperature: bool = True
     temperature_min: float = Field(default=0, ge=0, le=2, allow_inf_nan=False)
@@ -42,6 +43,8 @@ class Settings(BaseSettings):
     )
 
     data_dir: Path = Path("./data")
+    platform_enabled: bool = False
+    platform_env_file: Path = Path(__file__).resolve().parents[1] / ".platform.env"
     graph_backend: Literal["kuzu", "sqlite"] = "sqlite"
     embedding_provider: Literal["hash", "sentence_transformers"] = "hash"
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
@@ -49,6 +52,7 @@ class Settings(BaseSettings):
     rag_chunk_characters: int = Field(default=2000, ge=200, le=10000)
     gateway_url: str = ""
     gateway_model: str = "azure-openai-5-2"
+    gateway_output_token_parameter: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
     gateway_models: list[ModelProfile] = Field(default_factory=list)
     gateway_models_file: Path | None = Path(__file__).with_name("model_profiles.json")
     gateway_temperature: float | None = Field(default=0.1, ge=0, le=2, allow_inf_nan=False)
@@ -168,6 +172,7 @@ class Settings(BaseSettings):
             id=self.gateway_model,
             input_token_budget=self.model_input_token_budget,
             output_token_reserve=self.model_output_token_reserve,
+            output_token_parameter=self.gateway_output_token_parameter,
             context_token_limit=self.model_context_token_limit,
             supports_temperature=self.gateway_temperature is not None,
         )]
@@ -228,6 +233,7 @@ class Settings(BaseSettings):
             raise ValueError("Temperature is outside the selected model's configured range")
         return self.model_copy(update={
             "gateway_model": profile.request_model or profile.id,
+            "gateway_output_token_parameter": profile.output_token_parameter,
             "gateway_models": profiles,
             "model_input_token_budget": profile.input_token_budget,
             "model_output_token_reserve": max_output_tokens if max_output_tokens is not None else profile.output_token_reserve,

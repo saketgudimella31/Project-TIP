@@ -1,7 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { createFileRoute } from '@tanstack/react-router'
-import { Clock, Database } from 'lucide-react'
-import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card'
+import { Activity, Clock, Database } from 'lucide-react'
 import { errorMessage } from '../lib/requirements-api'
 import { metricTotal, parseMetrics, platformApi, serviceState } from '../lib/platform-api'
 
@@ -27,11 +26,14 @@ function Metrics() {
       ? values.reduce((sum, sample) => sum + sample.value, 0).toLocaleString()
       : 'Not reported'
   }
-  return <div className="space-y-6">
-    <header><h2 className="text-3xl font-bold">Metrics</h2><p>System performance and statistics</p></header>
+  return <div className="page-frame space-y-6">
+    <header className="page-header"><div>
+      <h2 className="page-title flex items-center gap-3"><Activity className="h-7 w-7 text-primary" aria-hidden="true" />Metrics</h2>
+      <p className="page-description">System performance</p>
+    </div></header>
     {metrics.isError && <p role="alert">{errorMessage(metrics.error)}</p>}
     {health.isError && <p role="alert">{errorMessage(health.error)}</p>}
-    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+    <dl className="summary-strip">
       {[
         { label: 'SQLite Status', icon: Database, value: sqlite === undefined ? 'Not reported' : sqlite ? 'Connected' : 'Unavailable',
           description: 'Analysis and source storage', color: sqlite === false ? 'text-red-600' : sqlite ? 'text-green-600' : '' },
@@ -42,33 +44,31 @@ function Metrics() {
         { label: 'Saved Requirements', icon: Database, value: total(['tip_saved_requirements']),
           description: 'Requirement records stored in SQLite', color: '' },
       ].map(({ label, icon: Icon, value, description, color }) => (
-        <Card key={label}><CardContent className="p-6">
-          <div className="flex justify-between gap-2"><span className="text-sm">{label}</span><Icon className="h-4 w-4" /></div>
-          <p className={`mt-3 text-2xl font-semibold ${color}`}>{value}</p>
-          <p className="mt-1 text-xs">{description}</p>
-        </CardContent></Card>
+        <div key={label} className="min-w-0">
+          <dt className="flex items-center gap-2 text-sm text-muted-foreground"><Icon className="h-4 w-4 shrink-0" aria-hidden="true" />{label}</dt>
+          <dd className={`metric-value break-words ${color}`}>{value}</dd>
+          <dd className="mt-2 text-xs text-muted-foreground">{description}</dd>
+        </div>
       ))}
-    </div>
-    <Card>
-      <CardHeader><CardTitle>Graph Operations</CardTitle><p className="text-sm">
-        Dependency, symbol, and cross-file relationship lookups recorded by the backend
-      </p></CardHeader>
-      <CardContent className="grid gap-4 sm:grid-cols-3">
+    </dl>
+    <section className="space-y-4 py-2" aria-label="Graph operations">
+      <h3 className="text-xl font-semibold">Graph operations</h3>
+      <dl className="grid gap-6 sm:grid-cols-3">
         <div>
-          <p className="text-sm">Total graph queries</p>
-          <p className="text-2xl font-semibold">{total(['graph_queries_total'])}</p>
+          <dt className="text-sm text-muted-foreground">Total graph queries</dt>
+          <dd className="metric-value">{total(['graph_queries_total'])}</dd>
         </div>
         <div>
-          <p className="text-sm">Successful</p>
-          <p className="text-2xl font-semibold">{graphQueries('success')}</p>
+          <dt className="text-sm text-muted-foreground">Successful</dt>
+          <dd className="metric-value text-emerald-700">{graphQueries('success')}</dd>
         </div>
         <div>
-          <p className="text-sm">Failed</p>
-          <p className="text-2xl font-semibold">{graphQueries('error')}</p>
+          <dt className="text-sm text-muted-foreground">Failed</dt>
+          <dd className="metric-value text-destructive">{graphQueries('error')}</dd>
         </div>
-      </CardContent>
-    </Card>
-    <details className="rounded border p-4">
+      </dl>
+    </section>
+    <details className="border-t py-5">
       <summary className="cursor-pointer font-medium">Raw metrics (Prometheus)</summary>
       <pre className="mt-4 min-h-10 overflow-auto text-sm">{metrics.isPending ? 'Loading metrics...' : metrics.data}</pre>
     </details>

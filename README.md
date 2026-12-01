@@ -1,23 +1,142 @@
-# Project-TIP
+# Project TIP
+
+Test Intelligence Platform is a local, single-user workspace for turning authorized
+source code and supporting evidence into reviewable requirements. It combines a
+React frontend, a FastAPI backend, local retrieval/graph services, and optional
+project/review/traceability workflows from the imported platform backend.
+
+Generated requirements are evidence-derived drafts. They require human review;
+generation does not execute the supplied application, prove implementation, or
+grant approval in an external test-management system.
+
+## Documentation
+
+| Guide | Contents |
+| --- | --- |
+| [Frontend README](frontend/README.md) | UI setup, routes, wizard, service placement, tests, and design conventions. |
+| [Backend README](backend/README.md) | Installation, environment settings, API groups, pipeline, storage, and troubleshooting. |
+| [Platform integration](backend/PLATFORM_INTEGRATION.md) | Optional mounting, separate configuration/database, migrations, and verification. |
+| [Imported platform README](backend/platform/README.md) | Full retained platform feature and standalone-reference documentation. |
+| [Codebase RAG README](src/codebase_rag/README.md) | Retrieval/graph package, local web/MCP entry points, configuration, and limitations. |
+| [Postman README](postman/README.md) | API example collection, variable handling, safe request sequences, and limitations. |
+| [qTest change log](QTEST_CHANGELOG.md) | Detailed qTest implementation/change notes. |
+
+This root guide contains the integrated setup and detailed model/qTest behavior.
+The focused guides cover their own component; they do not imply that every
+retained legacy adapter is enabled in the normal local application.
+
+## Repository Layout
+
+```text
+frontend/                 React UI, Vite, shared components, and Vitest tests
+backend/tip/              Main FastAPI application and analysis pipeline
+backend/tests/            Core HTTP, workflow, security, and export tests
+backend/platform/         Optional imported API, SQL models, migrations, and tests
+src/codebase_rag/          Local knowledge, graph, memory, and MCP package
+postman/                  Reference API collection and historical scripts
+backend/data/ and data/   Local runtime data; actual location follows TIP_DATA_DIR
+```
+
+The root Node package contains supporting dependencies, not the frontend run
+scripts. Use [frontend/package.json](frontend/package.json) for UI commands and
+[backend/pyproject.toml](backend/pyproject.toml) for Python dependencies. Historical
+alternative package/index/collection files are not replacement entry points.
+
+## Architecture
+
+```mermaid
+flowchart LR
+	UI["React frontend"] --> API["TIP /api/v1"]
+	API --> DB[("Local SQLite")]
+	API --> RAG["Codebase RAG and graph"]
+	API --> Gateway["Configured AI Gateway"]
+	Jira["Configured Jira"] -->|"read-only evidence"| API
+	API -->|"reviewed requirements"| QTest["Configured qTest"]
+	MCP["Optional local MCP client"] --> API
+	API -->|"optional mount"| Platform["Platform /platform/api/v1"]
+	Platform --> SQL[("Separate SQL Server")]
+```
+
+The platform mount is opt-in and does not replace TIP's existing APIs or SQLite
+records. Normal UI service sessions are not copied into platform configuration.
 
 ## Local Setup
+
+The combined backend requires Python 3.12 or newer. The additional platform
+workflows are integrated as an optional mounted API; see
+[backend/PLATFORM_INTEGRATION.md](backend/PLATFORM_INTEGRATION.md) for installation,
+database configuration, migration, and offline verification commands.
 
 TIP is a single-user, loopback-only workspace. SQLite is the default graph backend;
 Kuzu is optional and is not required for normal operation. Keep
 `TIP_GRAPH_BACKEND=sqlite` unless you explicitly install the backend's `graph` extra.
 
-From the project root on Windows (Git Bash):
+Prerequisites are Python 3.12+, Node.js 22.12+, npm, and Git for repository inputs.
+For a new checkout on Windows Git Bash, run from the project root. Skip environment
+creation if you already have the intended environment:
 
 ```sh
-.venv/Scripts/python.exe -m uvicorn tip.app:create_app --factory --host 127.0.0.1 --port 8000
-npm --prefix frontend run dev
+python --version
+node --version
+python -m venv .venv
+./.venv/Scripts/python.exe -m pip install --upgrade pip
+./.venv/Scripts/python.exe -m pip install -e "./backend[platform,platform-test,test]"
+npm --prefix frontend ci
 ```
 
-The frontend proxies `/api` to the local backend on port 8000. Backend dependencies
-must be installed from `backend/pyproject.toml`; frontend dependencies come from
-`frontend/package.json`.
+The platform extras support the combined test suite; installing them does not
+enable the platform mount or provision SQL Server. Use the same interpreter for
+installation, tests, and the server. On Linux/macOS, substitute `.venv/bin/python`
+for the Windows interpreter path.
+
+Configure the backend's service URLs and limits through local environment
+settings before connecting. Do not commit credentials. Start the backend in one
+terminal, from the project root:
+
+```sh
+cd backend
+../.venv/Scripts/python.exe -m uvicorn tip.app:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+In a second terminal at the project root:
+
+```sh
+npm --prefix frontend run dev -- --port 3001
+```
+
+Open `http://127.0.0.1:3001/`. API documentation is at
+`http://127.0.0.1:8000/docs`. The frontend proxies `/api` to the local backend on
+port 8000. The Vite configuration defaults to port 3000; the command above
+explicitly selects the commonly used local port 3001.
+
+Do not start competing servers on occupied ports or stop another user's process.
+The backend defaults to `./data` relative to its working directory: the command
+above uses `backend/data`. Configure `TIP_DATA_DIR` explicitly if another directory
+is intended. Existing root and backend data directories must not be deleted or
+silently treated as interchangeable. Restarting the backend clears service sessions.
 
 ## Connections and Models
+
+New analyses now pass through exact candidate cleanup and document-wide semantic
+consolidation before final FR/TR IDs, traceability, and exports are built. Both
+backend generation paths share the human-readable requirement prompt and text
+sanitizer. Word, canonical JSON, and qTest XLSX use the same final requirements;
+Word uses consolidated summaries and review items rather than raw batch notes.
+Candidate mappings and processing notes remain in separate consolidation audit
+metadata. If only review-source references are missing, repeated, or unknown,
+TIP makes at most two review-only correction requests using the supplied notes
+and final scope. It does not regenerate valid requirements, silently drop notes,
+or renumber references. Corrections use the selected model's budgets, count toward
+model requests, and check cancellation before each request. Corrected reference
+mappings and the correction count remain in audit metadata, not report prose.
+Invalid or over-budget consolidation still fails without publishing a report.
+Existing saved reports are unchanged and must be regenerated to use these fixes.
+
+The output hierarchy permits one parent-child level. If a model adds an empty
+`childRequirements: []` field to a leaf child, the backend removes only that empty
+field from a copy of the response, preserving child content and evidence. Nonempty
+or malformed nested content is not discarded; it must pass the normal correction
+and validation path. Mechanical normalization notices remain in audit metadata.
 
 For the edited file set, implementation notes, and recorded test results, see the
 [qTest change log](QTEST_CHANGELOG.md).
@@ -27,14 +146,40 @@ completion endpoint), `TIP_QTEST_BASE_URL`, and `TIP_JIRA_BASE_URL`. HTTPS is
 required except for loopback test services. URLs must not contain credentials,
 query strings, or fragments. Never commit credentials or enter them in chat.
 
-Keep `TIP_REQUIRE_CONNECTION_SESSIONS=true` (the default). The dashboard verifies
-credentials before retaining them in backend process memory. Status responses
-contain only connection flags, the qTest project/module IDs, and the configured Jira
+Keep `TIP_REQUIRE_CONNECTION_SESSIONS=true` (the default). Connection forms verify
+credentials before retaining them in backend process memory. AI Gateway connects
+on the dashboard, Jira connects in supporting evidence, and qTest connects on
+the analysis results page only. The dashboard does not show qTest authentication
+or destination controls. Status responses
+contain only connection flags, the qTest project/module IDs and connection revision, and the configured Jira
 authentication method. Password fields are cleared after submitting verification;
 tokens are not saved to browser storage, query caches, SQLite, or task metadata.
 Disconnect and backend shutdown clear retained sessions. An operation already
 in flight can finish using its private settings snapshot; disconnect prevents
 new operations and invalidates unfinished connection checks.
+
+After connecting qTest, the requirements wizard's **Target application** input
+offers searchable application-name suggestions. Select the full label to retain
+the exact qTest name in the analysis and workbook. The adjacent refresh button
+reloads the catalog; manual entry remains available if qTest is not connected or
+the lookup fails.
+
+`GET /api/v1/connections/qtest/applications?project_id=232` uses the saved backend
+session to read the project's requirement field definitions. It selects only the
+exact `Application` field with `is_active: true`, not `Application (unused)`, then
+uses its inline `allowed_values` when present. Otherwise it reads every page of
+the supplied `allowed-values` link after checking its origin, endpoint path, and
+project scope. It never substitutes a project field ID into an assumed global
+field URL. Only named options with `is_active: true` are returned. Field IDs are
+discovered, not hardcoded. Duplicate active names are shown once (ignoring case
+and surrounding whitespace), keeping an original label. If duplicate names have
+different option IDs, the catalog returns `value: null` rather than choosing an ID.
+The picker selects the name only; upload validation still rejects ambiguous field
+mappings. Failed pages and repeated pagination produce an error instead of a
+partial catalog. This lookup creates no requirements.
+Names are cached in frontend memory for one minute per connected project/session
+and discarded when unused; no token or application catalog is persisted to browser
+storage or SQLite. Upload-time validation still applies.
 
 The dashboard remains available for connection setup. All other frontend tabs and
 direct page URLs require a freshly checked, verified AI Gateway connection.
@@ -43,44 +188,60 @@ status refreshes return protected pages to the dashboard. qTest and Jira connect
 remain optional for navigation. This is a frontend workflow gate, not a separate
 user login system or a replacement for backend authorization.
 
-The light interface uses white navigation, a pale-blue dashboard banner, subtle
-card borders, and blue primary actions. Shared colors and the orange keyboard
-focus indicator are defined in [frontend/src/styles.css](frontend/src/styles.css).
-The wizard groups inputs into clear steps and gives analysis guidance its own
-full-width area. Downloads are grouped by format; the report UI provides direct
-qTest API import and a manual Excel fallback, without automated browser controls.
+The interface uses the same full-width shell, page headings, underlined navigation,
+and status styling across Dashboard, Requirements, Tasks, and Metrics, in that order.
+Source Sans 3 is bundled locally; the browser does not request fonts from an external service.
+The dashboard uses large credential fields and actions, while application/scope and
+model settings share a compact two-column layout on desktop. The optional draft-memory
+project field stays visible, and wizard navigation stays accessible at the bottom.
+Jira credentials use a compact layout within the two-choice Jira stories control.
+Shared colors, spacing, and keyboard focus are defined in
+[frontend/src/styles.css](frontend/src/styles.css). Body text is 18px, standard
+labels and controls are 16px, and secondary text is at least 14px. The workflow is:
+
+1. **Application and scope**: choose the application, scope, model, and optional model overrides.
+2. **Source and supporting evidence**: add source code and supporting files.
+	Under **Jira stories**, choose **Local upload** for JSON/TXT/MD files or
+	**Jira account** to authenticate and fetch selected issue keys. Design documents
+	and existing-requirement uploads remain available in either mode. Selected and
+	fetched story files are retained when switching modes and can be cleared.
+3. **Review and generate**: check all inputs and submit the analysis.
+4. **Analysis results**: a separate `/requirements?task=...` page shows progress,
+   errors, report counts, and DOCX/JSON/XLSX/ZIP downloads. Connect qTest here,
+   select the destination, confirm report review, and choose **Upload to qTest**.
+
+Jira is an evidence source; qTest is the destination for reviewed generated
+requirements. Fetching Jira evidence never writes to either service. The
+`POST /api/v1/connections/jira/evidence` endpoint accepts 1-20 issue keys, uses the
+verified in-memory Jira session, and returns files compatible with story uploads.
+It preserves the source metadata, enforces input limits, rejects session changes,
+and returns `Cache-Control: no-store`. Credentials are not included in the files.
+Restart the backend to load new routes, then reconnect the required services.
 
 - AI Gateway verifies access with a small JSON completion, which may incur a charge.
 - qTest requires a positive numeric project ID and API token. Verification reads
 	`/api/v3/projects/{project_id}` and confirms the returned project ID. It does
 	not read field settings, upload requirements, or verify creation permissions.
-	An optional module ID is configured only on this dashboard form and retained
-	with the session. Use the numeric module ID from the qTest URL, not the `MD-#`
-	display number. API import permits a blank module for the Requirements root;
-	automated Excel import requires an existing module.
-	After generation, review the report and choose **Import via qTest API** to
+	The analysis results page includes a normal qTest form with visible
+	project ID and token fields. Verification and disconnection are grouped together;
+	a separate upload-destination section provides the URL resolver without a saved-destination display.
+	Destination editing is enabled only for a verified connection. Verification clears
+	the token without hiding the form. Account and destination values come from the verified session,
+	and server URLs come from backend configuration, never customer-specific UI constants.
+	The resolved module is retained with the session. API import also
+	permits the Requirements root as the destination.
+	After generation, review the report and choose **Upload to qTest** to
 	create requirements using the saved token and project/module. Confirm the
 	destination before the request is sent. The confirmation explicitly permits
-	preserving unmatched/read-only TIP metadata in Description. When field definitions
+	omitting unmatched/read-only TIP metadata from qTest, retaining it in the workbook. When field definitions
 	are available, core qTest fields and dropdown values are validated before creation.
 	If settings return HTTP 403, confirmation permits the observed-field fallback
-	described below: core fields use exact observed option values; other Excel values
-	are preserved as labeled text in Description. Confirmed records, duplicates from
+	described below: core fields use exact observed option values; Description contains
+	only the Excel Description cell, without appended column values. Confirmed records, duplicates from
 	previous TIP imports, and partial/uncertain results are reported separately.
 	There are no automatic upload retries or browser-automation calls.
-	Use **Prepare manual import** for the normal-browser fallback.
-	The manual-import section provides only a normal-browser hyperlink to the
-	project's Requirements page, followed by mapping, validation, and duplicate-check
-	guidance. The workbook remains available in the generated artifact downloads above.
-	Manual preparation does not launch Playwright, read restricted
-	field settings, upload records, or mark an import successful. In qTest, select
-	the workbook and verify the project/module, mappings, validation, and final
-	created records yourself. Worksheet names can affect module placement.
-	For new requirements leave the system Id unmapped, and use an allowed
-	Application value (or omit that mapping only when the field is optional).
-	Manual imports are not automatically recorded in TIP's duplicate ledger.
-	Generated artifact download links remain available. The manual action does not
-	submit uploads; confirm manual uploads in qTest's own import wizard.
+	The workbook remains available for download. Imports performed outside TIP
+	are not automatically recorded in TIP's duplicate ledger.
 	Browser SSO is separate from TIP's API token.
 	Blank Vera approval fields
 	remain unset: reviewing or importing a report does not grant Vera approval.
@@ -88,6 +249,13 @@ qTest API import and a manual Excel fallback, without automated browser controls
 	blocked because they require their separate authorized workflows.
 	The direct JSON upload API reads field IDs and allowed values at upload time,
 	unless approved project definitions are explicitly supplied.
+	For populated fields with linked allowed values, upload preflight uses the
+	validated metadata link and reads all pages before creating any requirement.
+	It sends resolved option codes, not dropdown labels. Application options must
+	have `is_active: true`; ambiguous codes, malformed options, unsafe links, and
+	failed or repeated pages block the upload rather than guessing a value.
+	Multi-select fields use an array-encoded `field_value` (for example, `"[71]"`
+	for one numeric option), while single-select fields retain scalar option codes.
 	HTTP 403 from
 	`/api/v3/projects/{project_id}/settings/requirements/fields` blocks full-field mapping
 	but can use the explicitly approved observed-field fallback;
@@ -102,32 +270,75 @@ qTest API import and a manual Excel fallback, without automated browser controls
 	or upstream response bodies. It does not follow redirects or attempt creation.
 	Successful checks do not guarantee that every worksheet field can be mapped or
 	that requirement creation is permitted. After a backend restart, reconnect qTest
-	on the dashboard before checking access or importing a saved report.
+	on the results page before checking access or uploading requirements.
 	HTTP 401 means qTest rejected credentials or project access.
 	Failed or uncertain uploads are never represented as successful; confirmed
 	earlier records are reported separately to avoid duplicate uploads and are not
-	updated on retry. Results report total, newly created, previously uploaded, and
-	remaining requirement counts. Older reports without a saved XLSX must be regenerated.
+	updated on retry. API responses retain total, newly created, previously uploaded,
+	and remaining requirement counts. The frontend shows upload status and relevant
+	warnings, not record-ID tables or count breakdowns. Older reports without a saved XLSX must be regenerated.
 - Jira verifies `/rest/api/{version}/myself`. Set `TIP_JIRA_AUTH_METHOD` to `basic`
-	for email/API token, `bearer` for PAT, or `auto` for the existing email-based
-	selection. `TIP_JIRA_API_VERSION` supports `2` or `3`. Issue imports reuse the
-	verified session; uploaded story evidence does not require a Jira connection.
+	for the account login/token, `bearer` for PAT, or `auto` to select Basic when
+	a login is supplied and Bearer when it is blank. Jira Cloud Basic authentication
+	requires the account email; a Server/Data Center username must be a login name,
+	not a display name. `TIP_JIRA_API_VERSION` supports `2` or `3`. Issue imports reuse
+	the verified session; uploaded story evidence does not require a Jira connection.
+
+### Jira Story Backend
+
+The supporting-evidence UI uses the existing TIP backend, not a separate Jira server:
+
+| Endpoint | Request | Result |
+| --- | --- | --- |
+| `POST /api/v1/connections/jira` | `email` (account login or empty), `token` | Verifies the identity and retains credentials in process memory only. |
+| `POST /api/v1/connections/jira/evidence` | `issue_keys` array | Returns `files` containing a name and JSON content compatible with story uploads. |
+| `DELETE /api/v1/connections/jira` | No credentials | Clears the Jira session and invalidates in-flight fetch results. |
+| `GET /api/v1/connections` | No credentials | Returns configuration and connection flags, never tokens. |
+
+Set `TIP_JIRA_BASE_URL` in the backend environment. Select `TIP_JIRA_API_VERSION=2`
+for Jira Server/Data Center, or the appropriate `2`/`3` API for Jira Cloud. The
+existing `email` request field also accepts a service-account login name. PATs may
+be supplied raw or with a `Bearer ` prefix. Authentication mode remains controlled
+by `TIP_JIRA_AUTH_METHOD`; verification does not imply access to every issue.
+Restart the backend after changing environment settings and reconnect through the UI.
+
+Fetch requests accept 1-20 issue keys, each at most 100 characters. Keys are
+normalized to uppercase and deduplicated. Descriptions and a configured
+`TIP_JIRA_ACCEPTANCE_FIELD` are converted from Jira rich text; source priority,
+status, labels, and components are preserved in the exported evidence. No Jira
+issues are created or changed. A later issue failure returns no partial file list.
+
+Invalid request shapes return `422`; a missing verified session returns `400`;
+session changes return `409`; combined evidence limits return `413`; upstream or
+malformed-story failures return `502`; network timeouts return `504`. Upstream
+`401`, `403`, `404`, and `429` responses include a safe explanation without the
+upstream body or credentials. Inactive identities are rejected, redirects are not
+followed, and evidence responses use `Cache-Control: no-store`.
 
 ### Limited-Permission API Import
 
 A successful Create Requirement request does not imply permission to manage site
 fields. The report's API import can continue after a field-settings **403** when
 the creation confirmation explicitly approves observed-field mapping. API clients
-must send both `preserve_unmapped: true` and `allow_observed_fields: true`;
+send `omit_unmapped: true` and `allow_observed_fields: true` to match the report button;
 the fallback is disabled by default for callers that have not approved it.
+`omit_unmapped` and `preserve_unmapped` cannot both be true. Older API clients may
+explicitly use `preserve_unmapped: true` instead to retain the original behavior of
+appending unmapped workbook values to Description.
 
 When a module is selected, TIP first verifies its numeric ID with the project's
 module endpoint. An inaccessible, missing, or mismatched module stops the fallback
 before any POST; it never silently switches the destination to the project root.
 Use the folder's API ID, not a requirement ID or an `MD-#` display number.
 
-TIP reads up to 500 existing requirements from the selected project to discover
-unambiguous field IDs and exact display-label/API-value pairs. It assigns the
+TIP reads all available requirements from the selected project, across folders, to
+discover unambiguous field IDs and exact display-label/API-value pairs. It requests
+100 records per page until qTest returns a shorter or empty final page, with no
+fixed record or page limit. The entire scan finishes before any requirements are
+created; a failed or repeated page stops the upload rather than using incomplete
+mappings. Large projects can take longer. This scans records accessible to the
+connected token in that project, not other projects or the full Application dropdown.
+It assigns the
 workbook's Status, Priority, Type, Application, and Testable, plus Name and
 Description. It never substitutes Draft for New, invents option IDs, or copies
 another record's content. An Application containing only an APM number must match
@@ -140,8 +351,10 @@ does not choose a replacement. An all-blank Priority column needs no field/optio
 mapping. The result warns about omitted priorities: qTest may apply a default or
 reject the import if its project rules require Priority.
 
-Description supports text and special characters through HTML escaping. All other
-populated workbook values remain labeled in Description. Sprint and Project Details
+Description contains only the Excel Description cell, with HTML escaping and line
+break rendering to preserve its text and special characters. No TIP metadata or
+values from other columns are appended by the report upload. Separately mapped fields
+remain assigned; unmapped values remain in the saved workbook only. Sprint and Project Details
 are not required by this fallback and are left unassigned as separate qTest fields.
 Observed values do not prove field writability, option activity, or the complete
 required-field schema: qTest can still reject additional mandatory fields. Approved
@@ -346,6 +559,14 @@ Input budget plus output reserve must not exceed the context limit. Optional
 `temperature_min` and `temperature_max` default to 0 and 2. Set
 `TIP_GATEWAY_TEMPERATURE` to an allowed default. Temperature is automatically
 omitted when a profile sets `supports_temperature=false`.
+Profiles may set `output_token_parameter` to `max_tokens` (the compatibility
+default) or `max_completion_tokens`. The bundled `azure-openai-o3-mini` profile
+uses `max_completion_tokens`, as required by Azure OpenAI reasoning-model Chat
+Completions. This applies to analysis, correction, and connection-check requests
+without changing the selected token cap. Custom gateway profiles must specify
+the field their gateway accepts; TIP does not retry with a different field.
+For the explicit single-model configuration below, use
+`TIP_GATEWAY_OUTPUT_TOKEN_PARAMETER=max_completion_tokens` when required.
 `TIP_GATEWAY_MODEL` selects the default profile when present in the list;
 otherwise the first configured profile is used for verification and RAG queries.
 
@@ -444,6 +665,24 @@ not supplied. Nonempty inventories, requirements, summaries, and evidence are
 never fabricated. Explicitly changed context, targets, or document constants
 still fail validation.
 
+If the model entirely omits `analysisScope`, TIP reconstructs a batch-only scope
+from the supplied analysis mode and code paths. Report warnings and limitations
+disclose the omission and the absence of model-reported exclusions or scope
+limitations. This does not claim complete file or repository coverage. Final
+counts are computed during backend aggregation. A present but malformed scope,
+changed analysis mode, missing assumptions, or invalid evidence still fails
+validation; requirements and evidence are never synthesized by this repair.
+
+TIP can repair narrowly defined model field-placement mistakes with a report
+warning. A valid, non-conflicting requirement `validationStatus` is renamed to
+`evidenceStatus`. Misplaced diagram/design references are transferred to the
+uniquely matched traceability row (or a row derived from the same requirement),
+not discarded. Conflicting references or ambiguous IDs still require correction.
+An evidence `lineOffset` is removed only when it agrees with the matching supplied
+artifact metadata; original line values then pass through normal citation
+validation. Unknown fields, invalid statuses, mismatched offsets, and missing
+evidence descriptions are not silently accepted.
+
 Inventory status spelling is normalized only for whitespace/case differences
 that resolve to an allowed status. Unknown values such as `PROCESSED` are not
 silently treated as `ANALYZED`. Repairs are logged and recorded in report warnings.
@@ -462,23 +701,33 @@ do not print evidence-path blocks. Canonical JSON remains an audit artifact.
 
 ## Integration Boundaries
 
+The UML schema supports component, class, sequence, package, activity, deployment,
+state-machine, and use-case diagrams. Sequence, activity, and state-machine entries
+can contain multiple diagrams. The model generates applicable types from the
+supplied evidence; the current UI does not offer a diagram-type picker. A report
+is not guaranteed to include all eight types. The final document embeds entries
+marked as generated after local rendering, rather than inventing unsupported designs.
+
 Mermaid diagrams are rendered locally using Node.js and the frontend dependencies.
 `svgdom` supplies SVG measurements, `@resvg/resvg-js` converts SVG to PNG, and
 `sharp` checks the PNG for blank output. The local renderer has a separate
 45-second process limit; changing the model request timeout does not change it.
 Missing renderer dependencies are reported before code analysis starts.
 
-No Pranav backend implementation or API contract was found in this repository.
-Finact / GitHub ID authentication has been removed as requested. Model access
-uses AI Gateway only. Service URLs still require actual administrator-provided
-endpoints; the model catalog does not supply AI Gateway, qTest, or Jira URLs.
+Main TIP model access uses AI Gateway. Service URLs require actual
+administrator-provided endpoints; the model catalog does not supply AI Gateway,
+qTest, or Jira URLs. The optional imported platform keeps its own provider
+configuration and mock/disabled-adapter boundaries, described in its guide.
 
 ## Verification
 
+Run from the repository root with the documented dependencies installed:
+
 ```sh
-.venv/Scripts/python.exe -m pytest backend/tests -q
+./.venv/Scripts/python.exe -m pytest backend/tests -q
 npm --prefix frontend test
 npm --prefix frontend run build
+npm --prefix frontend run lint
 ```
 
 The existing Kuzu-specific test requires the optional `graph` extra. For an
@@ -487,3 +736,31 @@ certification. Tests use synthetic credentials and mocked upstream services,
 never live customer credentials or real qTest uploads. Some legacy workflow tests
 explicitly disable session gating to inject mock gateways; connection/security
 tests explicitly enable the production default.
+
+The root GitLab CI configuration currently includes a SAST template; it does not
+establish that all commands above ran automatically. Use the platform integration
+guide for its separate pytest/Ruff/mypy gates. Broad legacy core lint/type findings
+and npm audit findings must be assessed separately; passing workflow tests is not
+security or live-provider certification.
+
+The documentation pass validated local links, npm script names, Postman JSON
+structure, and CLI help. Recent targeted runs verified 135 connection/Jira tests
+and 283 batching/workflow tests. Those are scoped checks, not a claim that every
+optional browser/Kuzu/SQL Server test or real external account was certified.
+
+### Recovery and Operational Notes
+
+- **Missing Jira configuration**: set `TIP_JIRA_BASE_URL` in the backend process
+	or local environment file, restart, and reconnect. If the editor protects that
+	file from assistant edits, configure it directly; do not bypass the protection.
+- **Review-source consolidation failure**: new analyses have up to two bounded
+	review-only correction attempts. Restart after code changes and submit a new
+	analysis. Existing failed tasks are not rewritten into successful reports.
+- **Model output or token-budget failure**: inspect the error and supplied scope.
+	The backend must not publish incomplete evidence as a successful report.
+- **qTest permission or partial-upload failure**: preserve the upload ledger and
+	inspect confirmed remote records before retrying. Do not guess missing mappings.
+- **Different data after startup**: check the working directory and `TIP_DATA_DIR`.
+	Do not erase existing databases as a troubleshooting shortcut.
+- **Port conflicts**: use the existing server or choose an approved unused port.
+	Backend/Frontend startup remains explicit and owned by the user running it.

@@ -1,7 +1,7 @@
 Metadata-Version: 2.4
 Name: tip-backend
 Version: 1.0.0
-Requires-Python: >=3.11
+Requires-Python: >=3.12
 Requires-Dist: fastapi<1,>=0.115
 Requires-Dist: uvicorn<1,>=0.32
 Requires-Dist: httpx<1,>=0.28
@@ -18,6 +18,8 @@ Requires-Dist: tree-sitter<0.26,>=0.25
 Requires-Dist: tree-sitter-javascript<0.26,>=0.25
 Requires-Dist: tree-sitter-typescript<0.24,>=0.23
 Requires-Dist: loguru<1,>=0.7
+Provides-Extra: browser
+Requires-Dist: playwright<2,>=1.50; extra == "browser"
 Provides-Extra: graph
 Requires-Dist: kuzu<0.12,>=0.11.3; extra == "graph"
 Provides-Extra: semantic
@@ -25,3 +27,18 @@ Requires-Dist: sentence-transformers<6,>=5; extra == "semantic"
 Provides-Extra: test
 Requires-Dist: pytest<9,>=8; extra == "test"
 Requires-Dist: xlwt<2,>=1.3; extra == "test"
+Provides-Extra: platform
+Requires-Dist: SQLAlchemy[asyncio]<2.1,>=2.0.36; extra == "platform"
+Requires-Dist: alembic<2,>=1.14; extra == "platform"
+Requires-Dist: aioodbc<0.6,>=0.5; extra == "platform"
+Requires-Dist: pyodbc<6,>=5.2; extra == "platform"
+Requires-Dist: sqlparse<1,>=0.5.3; extra == "platform"
+Requires-Dist: PyYAML<7,>=6; extra == "platform"
+Provides-Extra: platform-test
+Requires-Dist: aiosqlite<1,>=0.20; extra == "platform-test"
+Requires-Dist: pytest-asyncio<2,>=0.25; extra == "platform-test"
+Requires-Dist: ruff<1,>=0.11; extra == "platform-test"
+Requires-Dist: mypy<2,>=1.15; extra == "platform-test"
+Requires-Dist: types-PyYAML<7,>=6; extra == "platform-test"
+Requires-Dist: types-defusedxml<1,>=0.7; extra == "platform-test"
+Requires-Dist: types-openpyxl<4,>=3.1; extra == "platform-test"

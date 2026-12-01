@@ -6,12 +6,18 @@ from dataclasses import dataclass
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from docx import Document
-from docx.shared import Inches
+from docx.enum.section import WD_ORIENT, WD_SECTION
+from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_TABLE_ALIGNMENT
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.image.image import Image
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Inches, Pt, RGBColor
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
 from .models import AnalysisResult
-from .text_utils import strip_html
+from .utils.text_sanitizer import sanitize_analysis_text, sanitize_generated_text as strip_html
 
 QTEST_COLUMNS = (
     "Id", "Name", "Attachments", "Status", "Type", "Description", "Priority",
@@ -57,6 +63,7 @@ def _sources(requirement: dict) -> list[dict]:
 
 
 def canonical_requirements(result: AnalysisResult) -> dict:
+    result = AnalysisResult.model_validate(sanitize_analysis_text(result.model_dump()))
     source_code_supplied = bool(
         result.analysisScope.analyzedCodeFiles or result.codebaseInventory
     )
@@ -84,12 +91,15 @@ def canonical_requirements(result: AnalysisResult) -> dict:
                 source_code_supplied
                 and requirement_data["implementationEvidenceStatus"]
                 == "IMPLEMENTATION_EVIDENCED"
+                and requirement_data["evidenceStatus"] == "VERIFIED"
                 and any(item["evidenceType"] == "CODE" for item in evidence)
             )
             implementation_partial = (
                 source_code_supplied
-                and requirement_data["implementationEvidenceStatus"]
-                == "IMPLEMENTATION_PARTIALLY_EVIDENCED"
+                and (
+                    requirement_data["implementationEvidenceStatus"] == "IMPLEMENTATION_PARTIALLY_EVIDENCED"
+                    or requirement_data["evidenceStatus"] == "PARTIALLY_EVIDENCED"
+                )
                 and any(item["evidenceType"] == "CODE" for item in evidence)
             )
             parent = {
@@ -99,6 +109,7 @@ def canonical_requirements(result: AnalysisResult) -> dict:
                 "name": requirement_data.get("capability")
                 or requirement_data.get("category", requirement_id),
                 "description": requirement_data["requirement"],
+                "validationNotes": requirement_data["validationNotes"],
                 "module": None,
                 "status": "Draft for Human Validation",
                 "type": kind,
@@ -118,8 +129,8 @@ def canonical_requirements(result: AnalysisResult) -> dict:
                 "evidenceReferences": evidence,
                 "origin": _origin(evidence),
                 "evidenceStatus": (
-                    "IMPLEMENTATION_EVIDENCED" if implementation_verified
-                    else "PARTIAL_EVIDENCE" if requirement_data["evidenceStatus"] == "PARTIALLY_EVIDENCED"
+                    "PARTIAL_EVIDENCE" if implementation_partial or requirement_data["evidenceStatus"] == "PARTIALLY_EVIDENCED"
+                    else "IMPLEMENTATION_EVIDENCED" if implementation_verified
                     else "NOT_IMPLEMENTATION_VERIFIED"
                 ),
                 "implementationVerified": implementation_verified,
@@ -137,11 +148,15 @@ def canonical_requirements(result: AnalysisResult) -> dict:
                 child_implemented = (
                     source_code_supplied
                     and child_status == "IMPLEMENTATION_EVIDENCED"
+                    and child["evidenceStatus"] == "VERIFIED"
                     and any(item["evidenceType"] == "CODE" for item in child_evidence)
                 )
                 child_partial = (
                     source_code_supplied
-                    and child_status == "IMPLEMENTATION_PARTIALLY_EVIDENCED"
+                    and (
+                        child_status == "IMPLEMENTATION_PARTIALLY_EVIDENCED"
+                        or child["evidenceStatus"] == "PARTIALLY_EVIDENCED"
+                    )
                     and any(item["evidenceType"] == "CODE" for item in child_evidence)
                 )
                 child_id = f"{requirement_id}.{index}"
@@ -152,6 +167,7 @@ def canonical_requirements(result: AnalysisResult) -> dict:
                     "requirementLevel": "CHILD",
                     "name": child["name"],
                     "description": child["requirement"],
+                    "validationNotes": child["validationNotes"],
                     "priority": child["priority"],
                     "testable": bool(child["acceptanceCriterion"].strip()),
                     "acceptanceCriteria": [child["acceptanceCriterion"]]
@@ -159,8 +175,8 @@ def canonical_requirements(result: AnalysisResult) -> dict:
                     "evidenceReferences": child_evidence,
                     "origin": _origin(child_evidence),
                     "evidenceStatus": (
-                        "IMPLEMENTATION_EVIDENCED" if child_implemented
-                        else "PARTIAL_EVIDENCE" if child["evidenceStatus"] == "PARTIALLY_EVIDENCED"
+                        "PARTIAL_EVIDENCE" if child_partial or child["evidenceStatus"] == "PARTIALLY_EVIDENCED"
+                        else "IMPLEMENTATION_EVIDENCED" if child_implemented
                         else "NOT_IMPLEMENTATION_VERIFIED"
                     ),
                     "implementationVerified": child_implemented,
@@ -250,15 +266,6 @@ def canonical_requirements(result: AnalysisResult) -> dict:
         *result.limitations,
         *result.warnings,
     ]
-    if source_code_supplied and not class_coverage:
-        coverage_gaps.append(
-            "Class-by-class coverage was not returned; class counts are not claimed."
-        )
-    elif any(item["analysisStatus"] == "REVIEW_REQUIRED" for item in class_coverage):
-        coverage_gaps.append(
-            "Some classes need review because their supplied source was incomplete or ambiguous."
-        )
-
     return {
         "schemaVersion": "2.0",
         "project": {
@@ -379,6 +386,7 @@ def _qtest_priority(value, requirement_id: str) -> str:
 
 
 def create_qtest_workbook(canonical: dict) -> bytes:
+    canonical = sanitize_analysis_text(canonical)
     columns = _configured_qtest_columns()
     defaults = _configured_qtest_defaults()
     time_zone = os.environ.get("TIP_TIME_ZONE", "UTC")
@@ -471,10 +479,75 @@ def create_qtest_workbook(canonical: dict) -> bytes:
     return output.getvalue()
 
 
+def _format_report_table(table, widths: tuple[float, ...], *, header: bool = True):
+    table.style = "Table Grid"
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    table.autofit = False
+    for column, width in zip(table.columns, widths):
+        column.width = Inches(width)
+    for row_index, row in enumerate(table.rows):
+        if header and row_index == 0:
+            row._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+        for cell, width in zip(row.cells, widths):
+            cell.width = Inches(width)
+            cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.TOP
+            properties = cell._tc.get_or_add_tcPr()
+            margins = OxmlElement("w:tcMar")
+            for side in ("top", "left", "bottom", "right"):
+                margin = OxmlElement(f"w:{side}")
+                margin.set(qn("w:w"), "90")
+                margin.set(qn("w:type"), "dxa")
+                margins.append(margin)
+            properties.append(margins)
+            for no_wrap in properties.findall(qn("w:noWrap")):
+                properties.remove(no_wrap)
+            if header and row_index == 0:
+                shading = OxmlElement("w:shd")
+                shading.set(qn("w:fill"), "E8EEF2")
+                properties.append(shading)
+            for paragraph in cell.paragraphs:
+                paragraph.paragraph_format.space_after = Pt(3)
+                paragraph.paragraph_format.line_spacing = 1.05
+                paragraph.paragraph_format.keep_with_next = header and row_index == 0
+                for run in paragraph.runs:
+                    run.font.size = Pt(9)
+                    run.bold = header and row_index == 0
+
+
+def _add_report_diagram(document, image: bytes):
+    section = document.sections[-1]
+    metadata = Image.from_blob(image)
+    available_width = section.page_width - section.left_margin - section.right_margin
+    available_height = section.page_height - section.top_margin - section.bottom_margin - Inches(1.6)
+    scale = min(available_width / metadata.px_width, available_height / metadata.px_height)
+    paragraph = document.add_paragraph()
+    paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    paragraph.paragraph_format.space_after = Pt(12)
+    paragraph.add_run().add_picture(
+        io.BytesIO(image),
+        width=round(metadata.px_width * scale),
+        height=round(metadata.px_height * scale),
+    )
+
+
 def create_final_document(
     result: AnalysisResult, canonical: dict, rendered_diagrams: dict[str, bytes],
 ) -> bytes:
+    result = AnalysisResult.model_validate(sanitize_analysis_text(result.model_dump()))
+    canonical = sanitize_analysis_text(canonical)
     document = Document()
+    section = document.sections[0]
+    section.page_width = Inches(8.5)
+    section.page_height = Inches(11)
+    section.top_margin = section.bottom_margin = Inches(0.75)
+    section.left_margin = section.right_margin = Inches(0.75)
+    normal = document.styles["Normal"]
+    normal.font.name = "Calibri"
+    normal.font.size = Pt(11)
+    normal.paragraph_format.space_after = Pt(7)
+    normal.paragraph_format.line_spacing = 1.1
+    for name in ("Title", "Heading 1", "Heading 2"):
+        document.styles[name].font.color.rgb = RGBColor.from_string("243C46")
     project = canonical["project"]
     summary = canonical["analysisSummary"]
     document.add_heading("TIP Evidence-Derived Requirements", 0)
@@ -516,53 +589,36 @@ def create_final_document(
         cells = table.add_row().cells
         cells[0].text = label
         cells[1].text = value
+    _format_report_table(table, (2.1, 4.9), header=False)
 
     document.add_heading("3. Business Capability Summary", 1)
     if result.applicationOverview.purpose:
         document.add_paragraph(result.applicationOverview.purpose)
-    table = document.add_table(rows=1, cols=5)
-    table.style = "Table Grid"
-    for cell, label in zip(table.rows[0].cells, (
-        "Requirement ID", "Capability", "Purpose", "Children", "Evidence",
-    )):
-        cell.text = label
-    for requirement in canonical["requirements"]:
-        if requirement["requirementLevel"] != "PARENT":
-            continue
-        row = table.add_row().cells
-        sources = ", ".join(sorted({
-            item["evidenceType"] for item in requirement["evidenceReferences"]
-        })) or "Not supplied"
-        for cell, value in zip(row, (
-            requirement["requirementId"], requirement["name"],
-            requirement["description"], str(len(requirement["children"])), sources,
-        )):
-            cell.text = value
+    else:
+        document.add_paragraph("An application-level purpose was not established from the supplied evidence.")
 
     document.add_heading("4. Parent and Child Requirements", 1)
+    document.add_paragraph(
+        "Evidence is limited to the supplied artifacts. Source references follow in section 6."
+        if project["sourceCodeSupplied"] else
+        "These requirements describe supporting evidence; implementation was not verified because code was not supplied."
+    )
     for requirement in canonical["requirements"]:
         level = requirement["requirementLevel"].title()
         document.add_heading(
             f"{requirement['requirementId']}: {requirement['name']}", 2,
         )
-        document.add_paragraph(
-            f"Requirement type: {level} | Status: Draft for Human Validation | "
-            f"Evidence: {requirement['evidenceStatus']}"
-        )
+        evidence_label = {
+            "IMPLEMENTATION_EVIDENCED": "Implementation evidenced",
+            "PARTIAL_EVIDENCE": "Partial evidence",
+            "NOT_IMPLEMENTATION_VERIFIED": "Implementation not verified",
+        }.get(requirement["evidenceStatus"], requirement["evidenceStatus"])
+        document.add_paragraph(f"{level} requirement | Evidence: {evidence_label}")
         document.add_paragraph(requirement["description"])
         if requirement["acceptanceCriteria"]:
             document.add_paragraph("Acceptance criteria")
             for criterion in requirement["acceptanceCriteria"]:
                 document.add_paragraph(criterion, style="List Bullet")
-        if project["sourceCodeSupplied"]:
-            document.add_paragraph(
-                "Technical evidence is limited to the analyzed code and cited source locations."
-            )
-        else:
-            document.add_paragraph(
-                "This requirement was derived from supporting evidence. "
-                "Implementation could not be verified because source code was not supplied."
-            )
 
     if project["sourceCodeSupplied"]:
         document.add_heading("5. Code Coverage", 1)
@@ -571,32 +627,30 @@ def create_final_document(
                 "Class-level coverage was not returned. No class counts or coverage percentage are claimed."
             )
         else:
-            table = document.add_table(rows=1, cols=7)
+            table = document.add_table(rows=1, cols=4)
             table.style = "Table Grid"
             for cell, label in zip(table.rows[0].cells, (
-                "Class", "Analysis status", "Parents", "Children",
-                "Methods analyzed", "Branches analyzed", "Notes",
+                "Class / source", "Analysis coverage", "Requirements", "Notes",
             )):
                 cell.text = label
             for entry in canonical["classCoverage"]:
                 row = table.add_row().cells
                 values = (
                     f"{entry['className']} ({entry['sourceFile']})",
-                    entry["analysisStatus"],
-                    ", ".join(entry["parentRequirements"]),
-                    ", ".join(entry["childRequirements"]),
-                    (
+                    entry["analysisStatus"] + "\nMethods: " + (
                         f"{len(entry['methodsAnalyzed'])}/{len(entry['methodsDiscovered'])}"
                         if entry["methodsDiscovered"] else "N/A"
-                    ),
-                    (
+                    ) + "\nBranches: " + (
                         f"{len(entry['branchesAnalyzed'])}/{len(entry['branchesDiscovered'])}"
                         if entry["branchesDiscovered"] else "N/A"
                     ),
+                    "Parents: " + (", ".join(entry["parentRequirements"]) or "None")
+                    + "\nChildren: " + (", ".join(entry["childRequirements"]) or "None"),
                     entry["notes"],
                 )
                 for cell, value in zip(row, values):
                     cell.text = value
+            _format_report_table(table, (1.75, 1.4, 1.4, 2.45))
 
     document.add_heading("6. Traceability", 1)
     trace_table = document.add_table(rows=1, cols=4)
@@ -618,11 +672,14 @@ def create_final_document(
             f"{item['startLine']}-{item['endLine'] or item['startLine']}"
             if item["startLine"] else ""
         )
+    _format_report_table(trace_table, (1.0, 2.5, 2.5, 1.0))
 
+    document.add_heading("7. Gaps and Review Items", 1)
     if canonical["coverageGaps"]:
-        document.add_heading("7. Gaps and Review Items", 1)
         for gap in canonical["coverageGaps"]:
             document.add_paragraph(str(gap), style="List Bullet")
+    else:
+        document.add_paragraph("No additional gaps were recorded. Human validation is still required.")
 
     diagrams = [
         (reference, diagram)
@@ -630,13 +687,24 @@ def create_final_document(
         if diagram.generated
     ]
     if diagrams:
-        document.add_heading("8. Evidence-Supported UML", 1)
-        for reference, diagram in diagrams:
+        for diagram_index, (reference, diagram) in enumerate(diagrams):
+            image = rendered_diagrams.get(reference)
+            metadata = Image.from_blob(image) if image else None
+            section = document.add_section(WD_SECTION.NEW_PAGE)
+            landscape = metadata is not None and metadata.px_width > metadata.px_height * 1.4
+            section.orientation = WD_ORIENT.LANDSCAPE if landscape else WD_ORIENT.PORTRAIT
+            section.page_width = Inches(11 if landscape else 8.5)
+            section.page_height = Inches(8.5 if landscape else 11)
+            if diagram_index == 0:
+                document.add_heading("8. Evidence-Supported UML", 1)
             document.add_heading(diagram.title, 2)
             document.add_paragraph(diagram.description)
-            image = rendered_diagrams.get(reference)
             if image:
-                document.add_picture(io.BytesIO(image), width=Inches(6))
+                _add_report_diagram(document, image)
+        section = document.add_section(WD_SECTION.NEW_PAGE)
+        section.orientation = WD_ORIENT.PORTRAIT
+        section.page_width = Inches(8.5)
+        section.page_height = Inches(11)
 
     document.add_heading("Human Validation", 1)
     document.add_paragraph(
@@ -650,4 +718,4 @@ def create_final_document(
 
 
 def canonical_json_bytes(canonical: dict) -> bytes:
-    return json.dumps(canonical, ensure_ascii=False, indent=2).encode("utf-8")
+    return json.dumps(sanitize_analysis_text(canonical), ensure_ascii=False, indent=2).encode("utf-8")

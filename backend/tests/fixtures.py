@@ -4,6 +4,24 @@ from pathlib import PurePosixPath
 from tip.models import AnalysisResult
 
 
+class SyntheticConsolidationGateway:
+    def complete_json(self, system, payload, **kwargs):
+        return {
+            "executiveSummary": "The supplied evidence describes order status.",
+            "businessSummary": "Order status is displayed for the supplied reporting context.",
+            "capabilities": [{
+                "kind": "TECHNICAL" if item["sourceGroup"] == "nonFunctionalRequirements" else "FUNCTIONAL",
+                "name": item.get("capability") or item.get("category") or item.get("name"),
+                "requirement": item["requirement"], "acceptanceCriterion": item["acceptanceCriterion"],
+                "members": [item["reference"]], "children": [],
+            } for item in payload["candidates"]],
+            "reviewItems": [{
+                "text": "Coverage is limited to the supplied evidence; human review is required.",
+                "sources": [item["reference"] for item in payload["reviewSources"]],
+            }] if payload["reviewSources"] else [],
+        }
+
+
 def sample_result(target, context, artifacts, with_diagram=False, coverage=None):
     evidence = [{
         "sourceType": a.sourceType, "sourceName": a.sourceName, "filePath": a.filePath,

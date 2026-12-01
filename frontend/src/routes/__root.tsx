@@ -1,12 +1,12 @@
 import { createRootRouteWithContext, Link, Navigate, Outlet, useMatches } from '@tanstack/react-router'
 import { useQuery, type QueryClient } from '@tanstack/react-query'
-import { Activity, Database, Home, ListTodo } from 'lucide-react'
+import { Activity, FileText, Home, ListTodo, Workflow } from 'lucide-react'
 import { requirementsApi } from '../lib/requirements-api'
 
 const navigation = [
   { to: '/', label: 'Dashboard', icon: Home },
+  { to: '/repositories', label: 'Requirements', icon: FileText },
   { to: '/tasks', label: 'Tasks', icon: ListTodo },
-  { to: '/repositories', label: 'Repositories', icon: Database },
   { to: '/metrics', label: 'Metrics', icon: Activity },
 ] as const
 
@@ -29,27 +29,29 @@ export function RootLayout() {
 
   return (
     <div className="min-h-screen">
-      <nav className="border-b bg-card text-foreground" aria-label="Main navigation">
-        <div className="mx-auto flex max-w-screen-2xl flex-wrap items-center gap-x-8 gap-y-3 px-4 py-4 sm:px-8">
-          <h1 className="text-xl font-semibold">Test Intelligence Platform</h1>
-          <div className="flex flex-wrap gap-2 text-sm">
+      <nav className="border-b border-t-[3px] border-t-brand-orange bg-card text-foreground" aria-label="Main navigation">
+        <div className="mx-auto flex w-full max-w-none flex-wrap items-center justify-between gap-x-8 gap-y-4 px-5 py-4 sm:px-8">
+          <div className="flex min-w-0 items-center gap-3">
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground" aria-hidden="true"><Workflow className="h-6 w-6" /></span>
+            <h1 className="text-xl font-semibold">Test Intelligence Platform</h1>
+          </div>
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
             {navigation.map(({ to, label, icon: Icon }) => to !== '/' && !verified ? (
               <button key={to} type="button" disabled
                 title="Verify AI Gateway on the dashboard to unlock this tab."
-                className="inline-flex cursor-not-allowed items-center gap-2 rounded-md px-3 py-2 text-muted-foreground opacity-50">
+                className="inline-flex min-h-11 cursor-not-allowed items-center gap-2 border-b-2 border-transparent px-2 py-2 text-muted-foreground opacity-50">
                 <Icon className="h-4 w-4" aria-hidden="true" />{label}
               </button>
             ) : (
               <Link key={to} to={to} activeOptions={{ exact: to === '/' }}
-                className="inline-flex items-center gap-2 rounded-md px-3 py-2 transition-colors hover:bg-accent"
-                activeProps={{ className: 'bg-secondary text-primary font-semibold' }}>
+                className="inline-flex min-h-11 items-center gap-2 border-b-2 border-transparent px-2 py-2 text-muted-foreground transition-colors hover:border-input hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:font-semibold aria-[current=page]:text-primary">
                 <Icon className="h-4 w-4" aria-hidden="true" />{label}
               </Link>
             ))}
           </div>
         </div>
       </nav>
-      <main className="mx-auto max-w-screen-2xl px-4 py-8 sm:px-8 lg:py-10">
+      <main className="mx-auto w-full max-w-none px-5 py-8 sm:px-8 lg:py-10">
         {isDashboard || verified ? <Outlet /> : checking
           ? <p role="status">Checking authentication...</p>
           : <Navigate to="/" replace />}

@@ -243,6 +243,10 @@ def synthetic_gateway_app(seen, diagram_enabled=False):
                 payload["Target_Application"], InputContext.model_validate(payload["Input_Context"]),
                 artifacts, with_diagram=diagram_enabled,
             ).model_dump()
+        elif "candidates" in payload and "finalScope" in payload:
+            from .fixtures import SyntheticConsolidationGateway
+
+            result = SyntheticConsolidationGateway().complete_json(data["messages"][0]["content"], payload)
         elif "sources" in payload:
             result = {"answer": "Settlement is documented in the supplied source.",
                       "citations": [payload["sources"][0]["id"]]}
@@ -325,12 +329,14 @@ def test_real_http_signed_gateway_rag_to_word(tmp_path, running_server, monkeypa
         assert "Parent and Child Requirements" in paragraphs
         assert "Traceability" in paragraphs
         assert "Draft for Human Validation" in paragraphs
-        assert "HLR-001" in paragraphs
+        assert "FR-001" in paragraphs
         if with_uml:
             with zipfile.ZipFile(io.BytesIO(document.content)) as archive:
                 assert any(name.startswith("word/media/") for name in archive.namelist())
                 assert "@startuml" not in archive.read("word/document.xml").decode()
-        assert len(seen) == 1
+        assert len(seen) == 2
+        assert "finalScope" in seen[1][0]
+        assert seen[0][1] != seen[1][1]
         if source_kind == "repository":
             assert seen[0][0]["Input_Context"]["sourceProvider"] == "GITLAB"
         assert seen[0][2] != "1793876274193"

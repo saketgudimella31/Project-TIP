@@ -1,16 +1,18 @@
 """Verified credentials retained only in this local backend process."""
 
+import json
 import threading
-from typing import Literal
+from typing import Annotated, Literal
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from .config import Settings
+from .extraction import Extractor, JiraStoryError, jira_stories
 from .gateway import Gateway, GatewayError
-from .models import GenerationOptions
-from .qtest import QTestError, check_import_access, resolve_qtest_module
+from .models import GenerationOptions, StoryEvidence
+from .qtest import QTestError, check_import_access, list_qtest_applications, resolve_qtest_module
 from .qtest_logging import qtest_request
 
 
@@ -89,9 +91,16 @@ class JiraConnection(BaseModel):
     @classmethod
     def api_token(cls, value: SecretStr):
         token = value.get_secret_value().strip()
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
         if not token or any(ord(char) < 33 or ord(char) > 126 for char in token):
             raise ValueError("Provide a valid Jira API token")
         return SecretStr(token)
+
+
+class JiraEvidenceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    issue_keys: list[Annotated[str, Field(max_length=100, pattern=r"^[A-Za-z][A-Za-z0-9_]*-\d+$")]] = Field(min_length=1, max_length=20)
 
 
 class ConnectionSessions:
@@ -138,7 +147,7 @@ class ConnectionSessions:
                 if self.gateway is None:
                     raise ValueError("Verify and connect AI Gateway on the dashboard before analysis")
                 if uses_jira and self.jira is None:
-                    raise ValueError("Verify and connect Jira on the dashboard before importing stories")
+                    raise ValueError("Verify and connect Jira in Supporting evidence before importing stories")
             return self.gateway_settings()
 
     def qtest_token(self, project_id: int) -> str:
@@ -147,7 +156,7 @@ class ConnectionSessions:
     def qtest_destination(self, project_id: int) -> tuple[str, int | None]:
         with self.lock:
             if self.qtest is None or self.qtest.project_id != project_id:
-                raise ValueError("Connect qTest for this project on the dashboard first")
+                raise ValueError("Connect qTest for this project before continuing")
             return self.qtest.token.get_secret_value(), self.qtest.module_id
 
     def status(self):
@@ -159,6 +168,7 @@ class ConnectionSessions:
                 "qtest_configured": bool(self.settings.qtest_base_url),
                 "qtest_project_id": self.qtest.project_id if self.qtest else None,
                 "qtest_module_id": self.qtest.module_id if self.qtest else None,
+                "qtest_connection_revision": self.revisions["qtest"],
                 "jira_configured": bool(self.settings.jira_base_url),
                 "jira_connected": self.jira is not None,
                 "jira_auth_method": self.settings.jira_auth_method,
@@ -168,6 +178,16 @@ class ConnectionSessions:
 
 def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) -> APIRouter:
     router = APIRouter(prefix="/api/v1/connections", tags=["connections"])
+
+    def evidence_response(files: list[dict], response: Response):
+        sizes = [len(item["content"].encode("utf-8")) for item in files]
+        config = sessions.settings
+        if (len(files) > config.max_files or sum(sizes) > config.max_upload_bytes
+                or any(size > config.max_supporting_file_bytes for size in sizes)
+                or any(len(item["content"]) > config.max_artifact_characters for item in files)):
+            raise HTTPException(413, "The selected evidence exceeds the analysis input limits; fetch fewer records.")
+        response.headers["Cache-Control"] = "no-store"
+        return {"files": files}
 
     @router.get("")
     def status():
@@ -181,6 +201,57 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
             return check_import_access(sessions.settings.qtest_base_url, project_id, token, audit=sessions.audit)
         except ValueError as error:
             raise HTTPException(400, str(error)) from None
+
+    @router.get("/qtest/applications")
+    def qtest_applications(response: Response, project_id: int = Query(gt=0, le=9007199254740991)):
+        response.headers["Cache-Control"] = "no-store"
+        with sessions.lock:
+            candidate = sessions.qtest
+            revision = sessions.revisions["qtest"]
+            if candidate is None or candidate.project_id != project_id:
+                raise HTTPException(400, "Connect qTest for this project before loading applications.")
+        try:
+            result = list_qtest_applications(
+                sessions.settings.qtest_base_url, project_id, candidate.token.get_secret_value(),
+                audit=sessions.audit,
+            )
+        except QTestError as error:
+            raise HTTPException(502, str(error)) from None
+        with sessions.lock:
+            if sessions.qtest is not candidate or sessions.revisions["qtest"] != revision:
+                raise HTTPException(409, "qTest connection changed; reload the application list.")
+        return result
+
+    @router.post("/jira/evidence")
+    def jira_evidence(body: JiraEvidenceRequest, response: Response):
+        with sessions.lock:
+            candidate = sessions.jira
+            revision = sessions.revisions["jira"]
+            if candidate is None:
+                raise HTTPException(400, "Connect Jira in Supporting evidence before fetching stories.")
+            config = sessions.settings.model_copy(update={
+                "jira_email": candidate.email, "jira_token": candidate.token,
+            })
+        try:
+            artifacts = jira_stories(body.issue_keys, config, Extractor(config))
+            files = []
+            for artifact in artifacts:
+                record = json.loads(artifact.content)
+                story = StoryEvidence(id=artifact.externalId, title=record["title"], description=artifact.content)
+                files.append({"name": f"jira-{artifact.externalId}.json",
+                              "content": json.dumps([story.model_dump(mode="json")], ensure_ascii=False)})
+        except httpx.TimeoutException:
+            raise HTTPException(504, "The Jira story request timed out. No evidence was added.") from None
+        except httpx.RequestError:
+            raise HTTPException(502, "Could not reach the configured Jira server. No evidence was added.") from None
+        except JiraStoryError as error:
+            raise HTTPException(502, f"{error} No evidence was added.") from None
+        except ValueError:
+            raise HTTPException(502, "Jira stories could not be fetched. Check issue keys, access, and evidence size limits.") from None
+        with sessions.lock:
+            if sessions.jira is not candidate or sessions.revisions["jira"] != revision:
+                raise HTTPException(409, "Jira connection changed; fetch the stories again.")
+            return evidence_response(files, response)
 
     @router.post("/qtest/resolve-module")
     def resolve_module(body: QTestModuleLookup, response: Response):
@@ -225,7 +296,7 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
             "request_model": selected.gateway_model,
             "parameters": {
                 **selected.generation_parameters(),
-                "max_tokens": selected.model_output_token_reserve,
+                selected.gateway_output_token_parameter: selected.model_output_token_reserve,
             },
             "request_timeout_seconds": selected.gateway_timeout,
             "message": (
@@ -310,9 +381,9 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
         if config.jira_api_version not in {"2", "3"}:
             raise HTTPException(400, "TIP_JIRA_API_VERSION must be 2 or 3")
         if config.jira_auth_method == "basic" and not body.email:
-            raise HTTPException(400, "The configured Jira authentication method requires an email")
+            raise HTTPException(400, "The configured Jira authentication method requires an account login name")
         if config.jira_auth_method == "bearer" and body.email:
-            raise HTTPException(400, "The configured Jira authentication method uses a Bearer token without email")
+            raise HTTPException(400, "The configured Jira authentication method uses a Bearer token without an account name")
         auth = (body.email, body.token.get_secret_value()) if body.email else None
         headers = {"Accept": "application/json"}
         if auth is None:
@@ -322,6 +393,8 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
                 response = client.get(
                     f"{config.jira_base_url}/rest/api/{config.jira_api_version}/myself",
                 )
+        except httpx.TimeoutException:
+            raise HTTPException(504, "The Jira connection check timed out. Credentials were not changed.") from None
         except httpx.RequestError:
             raise HTTPException(502, "Could not reach the configured Jira server") from None
         if response.status_code != 200:
@@ -333,8 +406,12 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
             identity = response.json()
         except ValueError:
             raise HTTPException(502, "Jira returned an invalid identity response") from None
-        if not isinstance(identity, dict) or not (identity.get("accountId") or identity.get("name")):
+        if not isinstance(identity, dict) or not any(
+            isinstance(identity.get(field), str) and identity[field].strip() for field in ("accountId", "name")
+        ):
             raise HTTPException(502, "Jira did not return an authenticated user")
+        if identity.get("active") is False:
+            raise HTTPException(403, "The Jira account is inactive. Credentials were not changed.")
         sessions.verified("jira", body, revision)
         return sessions.status()
 

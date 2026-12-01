@@ -35,7 +35,7 @@ from tip.documents import (
 from tip.extraction import Extractor, jira_stories, selected_root, source_directory
 from tip.gateway import CLASS_COVERAGE_WARNING, Gateway, GatewayError, model_body, signed_headers
 from tip.models import (
-    AnalysisOptions, Artifact, ChildRequirement, ClassCoverage, Evidence, InputContext, StoryEvidence,
+    AnalysisOptions, AnalysisResult, Artifact, ChildRequirement, ClassCoverage, Evidence, InputContext, StoryEvidence,
     SupportingInputs,
 )
 from tip.outputs import (
@@ -48,7 +48,7 @@ from tip.storage import Store
 from tip.validation import INVALID_DIAGRAM_WARNING, validate_mermaid, validate_result
 from codebase_rag.services.knowledge.local_store import Embeddings, LocalKnowledge
 
-from .fixtures import sample_result
+from .fixtures import SyntheticConsolidationGateway, sample_result
 
 def png_chunk(kind, data):
     return (
@@ -258,6 +258,31 @@ def test_document_only_outputs_do_not_claim_implementation_or_classes(tmp_path):
     assert b'"implementationVerified": false' in canonical_json_bytes(canonical)
 
 
+@pytest.mark.parametrize("implementation_status,evidence_status", [
+    ("IMPLEMENTATION_PARTIALLY_EVIDENCED", "VERIFIED"),
+    ("IMPLEMENTATION_EVIDENCED", "PARTIALLY_EVIDENCED"),
+])
+def test_partial_parent_and_child_evidence_is_not_promoted(tmp_path, implementation_status, evidence_status):
+    artifacts = Extractor(settings(tmp_path)).extract("orders.py", b"def order_status(): pass")
+    result = sample_result("Orders", input_context(), artifacts)
+    parent = result.highLevelRequirements[0]
+    parent.implementationEvidenceStatus = implementation_status
+    parent.evidenceStatus = evidence_status
+    parent.childRequirements = [ChildRequirement(
+        name="Order status", requirement=parent.requirement,
+        acceptanceCriterion=parent.acceptanceCriterion, priority=None,
+        sourceEvidence=parent.sourceEvidence,
+        implementationEvidenceStatus=implementation_status,
+        evidenceStatus=evidence_status,
+        validationNotes="The downstream implementation was not supplied.",
+    )]
+    canonical = canonical_requirements(result)
+    for requirement in canonical["requirements"]:
+        assert requirement["evidenceStatus"] == "PARTIAL_EVIDENCE"
+        assert requirement["implementationVerified"] is False
+        assert requirement["implementationVerification"] == "PARTIAL"
+
+
 def test_parent_child_ids_match_json_workbook_and_docx(tmp_path):
     artifact = Extractor(settings(tmp_path)).extract(
         "orders.py", b"def order_status(): return 'ready'", "CODE",
@@ -300,6 +325,27 @@ def test_parent_child_ids_match_json_workbook_and_docx(tmp_path):
     assert canonical["analysisSummary"]["classesDiscovered"] == 1
     assert canonical["analysisSummary"]["classesAnalyzed"] == 1
     assert canonical["classCoverage"][0]["parentRequirements"] == ["HLR-001"]
+    assert len(document.tables) == 3
+    assert len(document.tables[1].columns) == 4
+    for table in document.tables:
+        assert table.autofit is False
+        assert sum(column.width for column in table.columns) == document.sections[0].page_width - (
+            document.sections[0].left_margin + document.sections[0].right_margin
+        )
+        for row in table.rows:
+            assert [cell.width for cell in row.cells] == [column.width for column in table.columns]
+            for cell in row.cells:
+                assert not cell._tc.xpath("./w:tcPr/w:noWrap")
+                assert cell._tc.xpath("./w:tcPr/w:tcMar/w:left")
+    for table in document.tables[1:]:
+        assert table.rows[0]._tr.xpath("./w:trPr/w:tblHeader")
+    summary = text.split("3. Business Capability Summary\n", 1)[1].split(
+        "4. Parent and Child Requirements", 1,
+    )[0]
+    assert result.applicationOverview.purpose in summary
+    assert text.count("Evidence is limited to the supplied artifacts") == 1
+    assert "Evidence: Implementation evidenced" in text
+    assert "Evidence: IMPLEMENTATION_EVIDENCED" not in text
 
 
 def test_qtest_export_supports_custom_field_headers_and_defaults(tmp_path, monkeypatch):
@@ -319,6 +365,80 @@ def test_qtest_export_supports_custom_field_headers_and_defaults(tmp_path, monke
 
     assert workbook["Requirements"]["U1"].value == "Parent Req"
     assert workbook["Requirements"]["N2"].value == "Sprint 1"
+
+
+@pytest.mark.parametrize("width,height", [(2400, 400), (400, 2400), (600, 600)])
+def test_consolidated_report_fits_diagrams_without_distortion(tmp_path, width, height):
+    artifacts = Extractor(settings(tmp_path)).extract("orders.py", b"def order_status(): pass")
+    result = sample_result("Orders", input_context(), artifacts, with_diagram=True)
+    image = b"\x89PNG\r\n\x1a\n" + b"".join((
+        png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)),
+        png_chunk(b"IDAT", zlib.compress((b"\x00" + b"\x30\x60\x60" * width) * height)),
+        png_chunk(b"IEND", b""),
+    ))
+    document = Document(io.BytesIO(create_final_document(
+        result, canonical_requirements(result), {"componentDiagram": image},
+    )))
+    assert len(document.inline_shapes) == 1
+    diagram_page = document.sections[1]
+    assert (diagram_page.page_width > diagram_page.page_height) == (width > height * 1.4)
+    picture = document.inline_shapes[0]
+    assert picture.width <= diagram_page.page_width - diagram_page.left_margin - diagram_page.right_margin
+    assert picture.height <= diagram_page.page_height - diagram_page.top_margin - diagram_page.bottom_margin
+    assert picture.width / picture.height == pytest.approx(width / height, rel=0.00001)
+    picture_paragraph = next(paragraph for paragraph in document.paragraphs if paragraph._p.xpath(".//w:drawing"))
+    assert picture_paragraph.alignment == 1
+    assert document.sections[-1].page_width < document.sections[-1].page_height
+
+
+def test_multibatch_report_uses_final_summaries_without_pipeline_noise(tmp_path):
+    artifacts = Extractor(settings(tmp_path)).extract("orders.py", b"def order_status(): pass")
+    result = sample_result("Orders", input_context(), artifacts)
+    result.analysisScope.analysisBatchCount = 20
+    result.executiveSummary = "The supplied evidence describes order status reporting."
+    result.applicationOverview.purpose = "Order status is displayed for the supplied reporting context."
+    before = result.model_dump()
+    canonical = canonical_requirements(result)
+    document = Document(io.BytesIO(create_final_document(result, canonical, {})))
+    text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    executive = text.split("1. Executive Summary\n", 1)[1].split("2. Analysis Scope", 1)[0]
+    business = text.split("3. Business Capability Summary\n", 1)[1].split("4. Parent and Child Requirements", 1)[0]
+    assert len(executive.split()) < 80
+    assert len(business.split()) < 80
+    assert result.executiveSummary in executive
+    assert "analysis batches" not in executive
+    assert "7. Gaps and Review Items" in text
+    assert result.applicationOverview.purpose in business
+    assert "Long batch-specific summary" not in text
+    assert result.model_dump() == before
+
+
+def test_all_exports_share_sanitized_requirements_without_changing_provenance(tmp_path):
+    artifacts = Extractor(settings(tmp_path)).extract("orders.py", b"def orders(): pass")
+    result = sample_result("Orders", input_context(), artifacts)
+    result.executiveSummary = "<strong>Order reporting</strong><br>Supplied scope."
+    result.applicationOverview.purpose = "&lt;p&gt;Display order status.&lt;/p&gt;"
+    requirement = result.highLevelRequirements[0]
+    requirement.capability = '<strong class="editor">Order status</strong>'
+    requirement.requirement = "<p>The system shall display status.</p>"
+    requirement.acceptanceCriterion = '<span data-lexical-text="true">When requested, status is shown.</span>'
+    requirement.sourceEvidence[0].evidenceDescription = "The external contract includes <strong>status</strong>."
+    result.limitations = ["<div>Business terminology requires review.</div>"]
+    original = result.model_dump()
+    canonical = canonical_requirements(result)
+    exported = json.loads(canonical_json_bytes(canonical))
+    assert exported["requirements"][0]["name"] == "Order status"
+    assert exported["requirements"][0]["evidenceReferences"][0]["evidenceDescription"] == requirement.sourceEvidence[0].evidenceDescription
+    document = Document(io.BytesIO(create_final_document(result, canonical, {})))
+    text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    assert "<strong" not in text and "data-lexical-" not in text and "<br" not in text
+    assert "Business terminology requires review." in text
+    workbook = openpyxl.load_workbook(io.BytesIO(create_qtest_workbook(canonical)))
+    assert workbook["Requirements"]["B2"].value == exported["requirements"][0]["name"]
+    assert exported["requirements"][0]["description"] in workbook["Requirements"]["F2"].value
+    assert "<p>" not in workbook["Requirements"]["F2"].value
+    workbook.close()
+    assert result.model_dump() == original
 
 
 @pytest.mark.parametrize("priority, expected", [
@@ -420,6 +540,22 @@ def test_office_extraction_preserves_provenance(tmp_path):
     designs = extractor.extract("design.docx", docx_bytes(), "DESIGN_DOCUMENT")
     assert "Orders design" in designs[0].content
     assert "Capability | Display order status" in designs[0].content
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    (None, ""),
+    ('<strong class="editor-class" data-lexical-text="true">Requirement</strong>'
+     '<br>Expected behavior', "Requirement\nExpected behavior"),
+    ("Amount must be &gt; 0 &amp; less than 100.", "Amount must be > 0 & less than 100."),
+    ("&lt;strong&gt;Requirement&lt;/strong&gt;&lt;br&gt;Result", "Requirement\nResult"),
+    ("<style>a { color: red; }</style><script>alert(1)</script><p>Result</p>", "Result"),
+    ("```html\n<p>Result</p>\n```", "Result"),
+    ("Amount < 100 and > 0", "Amount < 100 and > 0"),
+])
+def test_generated_text_sanitizer(value, expected):
+    from tip.utils.text_sanitizer import sanitize_generated_text
+
+    assert sanitize_generated_text(value) == expected
 
 
 def test_xlsx_html_cell_text_is_stripped_and_qtest_description_is_plain_text(tmp_path):
@@ -777,6 +913,108 @@ def test_model_body_and_fresh_signature(tmp_path, monkeypatch):
     assert headers["api-key"] == "test-key"
     assert headers["Accept"] == "application/json"
     assert signed_headers(config, body)["Client-Request-Id"] != headers["Client-Request-Id"]
+
+
+@pytest.mark.parametrize("extension", [".jsp", ".jspx", ".jspf", ".tag", ".tagx", ".tld"])
+def test_jsp_request_requires_item_level_business_requirements(tmp_path, extension):
+    config = settings(tmp_path)
+    source = (
+        '<form action="/savePayment" method="post">\n'
+        '<label for="paymentAmt">Payment Amount</label>\n'
+        '<input id="paymentAmt" name="paymentAmt" required>\n'
+        '<button type="submit">Submit</button>\n'
+        '</form>\n'
+        '<table><tr><th>Transaction Date</th></tr>\n'
+        '<c:forEach items="${records}" var="row">\n'
+        '<tr><td><c:out value="${row.txnDt}"/></td></tr>\n'
+        '</c:forEach></table>\n'
+        '<c:if test="${not empty errors}"><p>Correct the highlighted entries.</p></c:if>\n'
+    )
+    artifacts = Extractor(config).extract(f"payment{extension}", source.encode())
+    assert len(artifacts) == 1 and artifacts[0].sourceType == "CODE"
+    request = json.loads(model_body("Payments", input_context(), artifacts, config))
+    prompt = request["messages"][0]["content"]
+    assert "5.2 JSP PAGE ITEMS AND BUSINESS LANGUAGE" in prompt
+    assert "requirements-v2-human-readable" in prompt
+    assert "Cover every meaningful page item" in prompt
+    assert "It is not every physical" in prompt
+    assert "Write capability labels, child names, requirement statements, and acceptance" in prompt
+    assert 'not "Declare paymentAmt"' in prompt
+    assert "A Submit button" in prompt
+    assert "Client-side checks are" in prompt
+    assert "only when their definitions are present in the supplied artifacts" in prompt
+    assert "Do not claim that rendering or execution was tested" in prompt
+    assert "Read the complete supplied page before drafting requirements" in prompt
+    assert "Splitting a camelCase identifier into words" in prompt
+    assert "Distinguish reading a value, changing a local" in prompt
+    assert "Perform a requirement quality check" in prompt
+    assert "which evidenced input or state to exercise" in prompt
+    assert "does not establish a date search, editable date, sorting, or database" in prompt
+    assert "Examples in this prompt are not application evidence" in prompt
+    payload = json.loads(request["messages"][1]["content"].split("\n", 1)[1])
+    assert payload["Codebase_Data"][0]["content"] == source
+
+
+@pytest.mark.parametrize("filename,source", [
+    ("payment.jsp", '<label for="amt">Payment Amount</label><input id="amt" required>'),
+    ("payment.py", 'def validate_amount(amt):\n    if amt is None:\n        raise ValueError("Payment amount is required")\n'),
+])
+def test_model_body_requires_specific_plain_language_requirements(tmp_path, filename, source):
+    artifacts = Extractor(settings(tmp_path)).extract(filename, source.encode())
+    request = json.loads(model_body("Payments", input_context(), artifacts, settings(tmp_path)))
+    prompt = request["messages"][0]["content"]
+    general_rules = prompt.split("5. FUNCTIONAL AND NON-FUNCTIONAL REQUIREMENTS", 1)[1].split(
+        "5.2 JSP PAGE ITEMS AND BUSINESS LANGUAGE", 1,
+    )[0]
+    assert "ALL supplied code" in general_rules
+    assert "Review the supplied code line by line in source order" in general_rules
+    assert "Do not generate one requirement per source line" in general_rules
+    assert "one concise\nstatement per independently testable behavior" in general_rules
+    assert "for both parents and children. Do not put internal" in general_rules
+    assert "Preserve those identifiers in sourceEvidence" in general_rules
+    assert "Do not merely split or\nrename an identifier" in general_rules
+    assert "exact spelling is necessary to test the supplied API contract" in general_rules
+    assert "This exception does not permit internal\nvariables to substitute for behavior" in general_rules
+    assert "Keep internal source identifiers in sourceEvidence or validationNotes" in prompt
+    assert "Move internal identifiers out of business-facing fields" in prompt
+    assert "Do not require useful identifiers" not in prompt
+    assert "Retain source identifiers in requirement text only when needed for precision" not in prompt
+    assert "Write acceptanceCriterion as an evidenced input or starting state" in general_rules
+    assert "Read every supplied condition, branch, loop, validation, and error path" in general_rules
+    assert "one short sentence where practical" in general_rules
+    assert "Do not repeat the requirement as its acceptance criterion" in general_rules
+    assert "not hard length limits" in general_rules
+    assert "Write executiveSummary as one short plain-text paragraph" in prompt
+    assert "Write applicationOverview.purpose, used for section 3" in prompt
+    assert "Use prose, not bullets, tables" in prompt
+    assert "Concision must never conceal a material uncertainty" in prompt
+    assert "Keep diagram labels short and readable" in prompt
+    hierarchy_rules = prompt.split("7. PARENT AND CHILD REQUIREMENTS", 1)[1].split(
+        "7.1 TECHNICAL EVIDENCE FOR THE CONSOLIDATED DOCUMENT", 1,
+    )[0]
+    assert "Group by the evidenced capability, not by" in hierarchy_rules
+    assert "with its own acceptanceCriterion and sourceEvidence" in hierarchy_rules
+    assert "Do not copy the parent's\nstatement into children" in hierarchy_rules
+    assert "child does not make unevidenced sibling behavior implemented" in hierarchy_rules
+    assert "do not add a child that restates its parent" in hierarchy_rules
+    assert "do not invent parentId or other properties" in hierarchy_rules
+    assert "precise expected result" in general_rules
+    assert "do not sacrifice necessary detail for brevity or invent detail" in general_rules
+    assert "Keep the existing JSON schema" in general_rules
+    payload = json.loads(request["messages"][1]["content"].split("\n", 1)[1])
+    assert payload["Codebase_Data"][0]["content"] == source
+
+
+def test_o3_mini_uses_completion_token_limit(tmp_path):
+    config = Settings(
+        _env_file=None, data_dir=tmp_path,
+        gateway_models_file=Path(__file__).parents[1] / "tip" / "model_profiles.json",
+    ).for_analysis("azure-openai-o3-mini", None)
+    artifacts = Extractor(config).extract("orders.py", b"def order_status(): pass")
+    request = json.loads(model_body("Orders", input_context(), artifacts, config))
+    assert request["max_completion_tokens"] == 32000
+    assert "max_tokens" not in request
+    assert "temperature" not in request
 
 
 def test_gateway_known_headers_require_credentials(tmp_path):
@@ -1174,6 +1412,233 @@ def supporting_response_case(tmp_path):
     return config, context, artifacts, sample_result("Orders", context, artifacts).model_dump()
 
 
+@pytest.mark.parametrize("mode", ["FULL", "INCREMENTAL", "UNKNOWN"])
+def test_gateway_restores_missing_scope_from_supplied_batch(tmp_path, monkeypatch, mode):
+    from tip.batching import AnalysisAccumulator
+    from tip.validation import validate_merged_result
+
+    context = input_context(analysisMode=mode, supportingInputs=SupportingInputs(
+        designDocumentsProvided=True, jiraUserStoriesProvided=False, rawRequirementsProvided=False,
+    ))
+    artifacts = [
+        Artifact(sourceType="CODE", sourceName="orders.jsp", filePath="pages/orders.jsp",
+                 content="<p>Order status</p>", lineOffset=30),
+        Artifact(sourceType="DESIGN_DOCUMENT", sourceName="design.txt",
+                 content="The system shall display order status."),
+    ]
+    raw = sample_result("Orders", context, artifacts).model_dump()
+    del raw["analysisScope"]
+    original = json.loads(json.dumps(raw))
+    calls = []
+
+    def send(body):
+        calls.append(json.loads(body))
+        return raw
+
+    gateway = Gateway(settings(tmp_path))
+    monkeypatch.setattr(gateway, "_send", send)
+    try:
+        result = gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    assert len(calls) == 1
+    assert raw == original
+    assert result.analysisScope.analysisMode == mode
+    assert result.analysisScope.includedFiles == ["pages/orders.jsp"]
+    assert result.analysisScope.analyzedCodeFiles == 0
+    assert result.analysisScope.analyzedSupportingArtifacts == 0
+    assert result.analysisScope.analysisBatchCount == 0
+    assert any("model omitted analysisScope" in warning for warning in result.warnings)
+    assert any("model omitted analysisScope" in limitation for limitation in result.limitations)
+    for field in ("highLevelRequirements", "nonFunctionalRequirements", "assumptions", "codebaseInventory", "supportingArtifactInventory"):
+        assert result.model_dump()[field] == original[field]
+    validate_result(result, artifacts, context, "Orders")
+    accumulator = AnalysisAccumulator()
+    accumulator.add(result)
+    merged = accumulator.finish(context, expected_code_files=1, expected_supporting_artifacts=1)
+    validate_merged_result(merged, context, "Orders", expected_code_files=1, expected_supporting_artifacts=1)
+    assert merged.analysisScope.analyzedCodeFiles == 1
+    assert merged.analysisScope.analyzedSupportingArtifacts == 1
+    assert merged.analysisScope.analysisBatchCount == 1
+    assert any("model omitted analysisScope" in warning for warning in merged.warnings)
+    assert any("model omitted analysisScope" in limitation for limitation in merged.analysisScope.limitations)
+
+
+@pytest.mark.parametrize("section", ["highLevelRequirements", "nonFunctionalRequirements"])
+def test_gateway_removes_only_empty_child_requirements_from_leaf_children(supporting_response_case, monkeypatch, section):
+    config, context, artifacts, raw = supporting_response_case
+    if section == "nonFunctionalRequirements":
+        parent = raw["highLevelRequirements"].pop()
+        parent["id"] = "NFR-001"
+        parent["category"] = parent.pop("capability")
+        raw[section].append(parent)
+        raw["requirementsToDesignTraceability"][0]["requirementId"] = parent["id"]
+    parent = raw[section][0]
+    parent["childRequirements"] = [{
+        "name": f"Status detail {index + 1}",
+        **{field: json.loads(json.dumps(parent[field])) for field in (
+            "requirement", "acceptanceCriterion", "priority", "sourceEvidence",
+            "implementationEvidenceStatus", "evidenceStatus", "validationNotes",
+        )},
+        "childRequirements": [],
+    } for index in range(4)]
+    original = json.loads(json.dumps(raw))
+    calls = []
+
+    def send(body):
+        calls.append(body)
+        return raw
+
+    gateway = Gateway(config)
+    monkeypatch.setattr(gateway, "_send", send)
+    try:
+        result = gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    assert len(calls) == 1
+    assert raw == original
+    children = result.model_dump()[section][0]["childRequirements"]
+    assert children == [{key: value for key, value in child.items() if key != "childRequirements"}
+                        for child in original[section][0]["childRequirements"]]
+    assert any("empty leaf childRequirements" in warning for warning in result.warnings)
+    assert "Only parents have childRequirements" in json.loads(calls[0])["messages"][0]["content"]
+    validate_result(result, artifacts, context, "Orders")
+
+
+def test_gateway_corrects_real_nested_children_without_losing_behavior(supporting_response_case, monkeypatch):
+    config, context, artifacts, invalid = supporting_response_case
+    parent = invalid["highLevelRequirements"][0]
+    child = {"name": "Order status", **{field: json.loads(json.dumps(parent[field])) for field in (
+        "requirement", "acceptanceCriterion", "priority", "sourceEvidence",
+        "implementationEvidenceStatus", "evidenceStatus", "validationNotes",
+    )}}
+    grandchild = {**json.loads(json.dumps(child)), "name": "Order status detail"}
+    parent["childRequirements"] = [{**child, "childRequirements": [grandchild]}]
+    corrected = json.loads(json.dumps(invalid))
+    corrected["highLevelRequirements"][0]["childRequirements"] = [child, grandchild]
+    original = json.loads(json.dumps(invalid))
+    calls = []
+
+    def send(body):
+        calls.append(json.loads(body))
+        return invalid if len(calls) == 1 else corrected
+
+    gateway = Gateway(config)
+    monkeypatch.setattr(gateway, "_send", send)
+    try:
+        result = gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    assert len(calls) == 2
+    assert invalid == original
+    assert result.model_dump()["highLevelRequirements"][0]["childRequirements"] == [child, grandchild]
+    assert "Only parents have childRequirements" in calls[1]["messages"][1]["content"]
+    validate_result(result, artifacts, context, "Orders")
+
+
+@pytest.mark.parametrize("nested", ["behavior", None, {}, False, ""])
+def test_gateway_does_not_discard_real_or_malformed_nested_children(supporting_response_case, monkeypatch, nested):
+    config, context, artifacts, raw = supporting_response_case
+    parent = raw["highLevelRequirements"][0]
+    child = {"name": "Order status", **{field: json.loads(json.dumps(parent[field])) for field in (
+        "requirement", "acceptanceCriterion", "priority", "sourceEvidence",
+        "implementationEvidenceStatus", "evidenceStatus", "validationNotes",
+    )}}
+    child["childRequirements"] = [json.loads(json.dumps(child))] if nested == "behavior" else nested
+    parent["childRequirements"] = [child]
+    original = json.loads(json.dumps(raw))
+    calls = []
+
+    def send(body):
+        calls.append(body)
+        return raw
+
+    gateway = Gateway(config)
+    monkeypatch.setattr(gateway, "_send", send)
+    try:
+        with pytest.raises(GatewayError, match=r"after two correction attempts.*childRequirements\.0\.childRequirements"):
+            gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    assert len(calls) == 3
+    assert raw == original
+
+
+@pytest.mark.parametrize("invalid", ["unknown-field", "unknown-source", "missing-description"])
+def test_empty_leaf_cleanup_preserves_other_validation_errors(supporting_response_case, monkeypatch, invalid):
+    config, context, artifacts, raw = supporting_response_case
+    parent = raw["highLevelRequirements"][0]
+    child = {"name": "Order status", "childRequirements": [], **{field: json.loads(json.dumps(parent[field])) for field in (
+        "requirement", "acceptanceCriterion", "priority", "sourceEvidence",
+        "implementationEvidenceStatus", "evidenceStatus", "validationNotes",
+    )}}
+    if invalid == "unknown-field":
+        child["unexpectedField"] = "must not be discarded"
+    elif invalid == "unknown-source":
+        child["sourceEvidence"][0]["sourceName"] = "not-supplied.txt"
+    else:
+        del child["sourceEvidence"][0]["evidenceDescription"]
+    parent["childRequirements"] = [child]
+    original = json.loads(json.dumps(raw))
+    calls = []
+
+    def send(body):
+        calls.append(body)
+        return raw
+
+    gateway = Gateway(config)
+    monkeypatch.setattr(gateway, "_send", send)
+    try:
+        with pytest.raises(GatewayError, match="after two correction attempts"):
+            gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    assert len(calls) == 3
+    assert raw == original
+
+
+@pytest.mark.parametrize("invalid,detail", [
+    ("null-scope", "analysisScope"),
+    ("partial-scope", "analysisScope.scopeDescription"),
+    ("changed-mode", "Model changed the supplied analysis scope"),
+    ("unknown-citation", "unknown evidence source"),
+    ("missing-description", "evidenceDescription"),
+    ("missing-assumptions", "assumptions"),
+])
+def test_gateway_scope_recovery_keeps_strict_validation(supporting_response_case, monkeypatch, invalid, detail):
+    config, context, artifacts, raw = supporting_response_case
+    if invalid == "null-scope":
+        raw["analysisScope"] = None
+    elif invalid == "partial-scope":
+        raw["analysisScope"] = {"analysisMode": context.analysisMode}
+    elif invalid == "changed-mode":
+        raw["analysisScope"]["analysisMode"] = "FULL"
+    else:
+        del raw["analysisScope"]
+        if invalid == "unknown-citation":
+            raw["highLevelRequirements"][0]["sourceEvidence"][0]["sourceName"] = "not-supplied.txt"
+        elif invalid == "missing-description":
+            del raw["highLevelRequirements"][0]["sourceEvidence"][0]["evidenceDescription"]
+        else:
+            del raw["assumptions"]
+    original = json.loads(json.dumps(raw))
+    calls = []
+
+    def send(body):
+        calls.append(body)
+        return raw
+
+    gateway = Gateway(config)
+    monkeypatch.setattr(gateway, "_send", send)
+    try:
+        with pytest.raises(GatewayError, match=f"after two correction attempts.*{detail}"):
+            gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    assert len(calls) == 3
+    assert raw == original
+
+
 @pytest.mark.parametrize("metadata_shape", ["missing", "partial"])
 def test_gateway_restores_known_metadata_without_inventing_analysis(supporting_response_case, monkeypatch, caplog, metadata_shape):
     config, context, artifacts, valid = supporting_response_case
@@ -1261,6 +1726,32 @@ def test_gateway_does_not_invent_missing_executive_summary(supporting_response_c
     assert "executiveSummary" not in raw
 
 
+@pytest.mark.parametrize("alias", ["analyzedSupportingartifacts", "analyzedsupportingartifacts"])
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_gateway_supporting_count_casing_preserves_values(supporting_response_case, monkeypatch, alias, conflicting):
+    config, context, artifacts, raw = supporting_response_case
+    count = len(artifacts)
+    raw["analysisScope"][alias] = count
+    if conflicting:
+        raw["analysisScope"]["analyzedSupportingArtifacts"] = count + 1
+    else:
+        del raw["analysisScope"]["analyzedSupportingArtifacts"]
+    original = json.loads(json.dumps(raw))
+    gateway = Gateway(config)
+    monkeypatch.setattr(gateway, "_send", lambda body: raw)
+    try:
+        if conflicting:
+            with pytest.raises(GatewayError, match="after two correction attempts"):
+                gateway.analyze("Orders", context, artifacts)
+        else:
+            result = gateway.analyze("Orders", context, artifacts)
+            assert result.analysisScope.analyzedSupportingArtifacts == count
+            validate_result(result, artifacts, context, "Orders")
+    finally:
+        gateway.close()
+    assert raw == original
+
+
 def test_gateway_summary_recovery_keeps_evidence_validation(supporting_response_case, monkeypatch):
     config, context, artifacts, raw = supporting_response_case
     del raw["executiveSummary"]
@@ -1272,6 +1763,241 @@ def test_gateway_summary_recovery_keeps_evidence_validation(supporting_response_
             gateway.analyze("Orders", context, artifacts)
     finally:
         gateway.close()
+
+
+@pytest.mark.parametrize("model", ["azure-openai-4.1-nano", "azure-openai-o3-mini"])
+@pytest.mark.parametrize("corrected", [True, False])
+def test_gateway_corrects_missing_scope_assumptions_and_extra_offset(supporting_response_case, monkeypatch, model, corrected):
+    config, context, artifacts, valid = supporting_response_case
+    config = config.model_copy(update={
+        "gateway_models_file": Path(__file__).parents[1] / "tip" / "model_profiles.json",
+    }).for_analysis(model, None)
+    invalid = json.loads(json.dumps(valid))
+    del invalid["analysisScope"]
+    del invalid["assumptions"]
+    invalid["requirementsToDesignTraceability"][0]["sourceEvidence"][0]["lineOffset"] = 0
+    calls = []
+
+    def send(body):
+        request = json.loads(body)
+        calls.append(request)
+        if len(calls) > 1:
+            feedback = request["messages"][1]["content"].split("Previous response JSON", 1)[0]
+            assert "analysisScope" in feedback
+            assert "assumptions" in feedback
+            assert "lineOffset is input-only" in feedback
+            assert "lineStart and lineEnd" in feedback
+            return valid if corrected else invalid
+        return invalid
+
+    gateway = Gateway(config)
+    monkeypatch.setattr(gateway, "_send", send)
+    try:
+        if corrected:
+            result = gateway.analyze("Orders", context, artifacts)
+            validate_result(result, artifacts, context, "Orders")
+        else:
+            with pytest.raises(GatewayError, match="after two correction attempts.*assumptions"):
+                gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    assert len(calls) == (2 if corrected else 3)
+    assert "lineOffset is input-only" in calls[0]["messages"][0]["content"]
+    for request in calls:
+        assert request["model"] == model
+        assert request[config.gateway_output_token_parameter] == 32000
+        assert "temperature" not in request
+    assert calls[1]["messages"][1]["content"].endswith(calls[0]["messages"][1]["content"])
+
+
+@pytest.mark.parametrize("trace_shape", ["present", "fields-moved", "row-absent"])
+@pytest.mark.parametrize("section", ["highLevelRequirements", "nonFunctionalRequirements"])
+def test_gateway_repairs_misplaced_requirement_fields(supporting_response_case, monkeypatch, trace_shape, section):
+    config, context, artifacts, _ = supporting_response_case
+    valid = sample_result("Orders", context, artifacts, with_diagram=True).model_dump()
+    if section == "nonFunctionalRequirements":
+        nonfunctional = valid["highLevelRequirements"].pop()
+        nonfunctional["id"] = "NFR-001"
+        nonfunctional["category"] = "Usability"
+        del nonfunctional["capability"]
+        valid[section].append(nonfunctional)
+        valid["requirementsToDesignTraceability"][0]["requirementId"] = "NFR-001"
+    valid["requirementsToDesignTraceability"][0]["relevantDesignElements"] = ["Order status display"]
+    raw = json.loads(json.dumps(valid))
+    requirement = raw[section][0]
+    requirement["validationStatus"] = requirement.pop("evidenceStatus")
+    trace = raw["requirementsToDesignTraceability"][0]
+    for field in ("relevantGeneratedDiagrams", "relevantDesignElements"):
+        requirement[field] = trace[field]
+        if trace_shape == "fields-moved":
+            del trace[field]
+    if trace_shape == "row-absent":
+        raw["requirementsToDesignTraceability"] = []
+    for evidence in requirement["sourceEvidence"]:
+        evidence["lineOffset"] = 0
+    original = json.loads(json.dumps(raw))
+    calls = []
+
+    def send(body):
+        calls.append(body)
+        return raw
+
+    gateway = Gateway(config)
+    monkeypatch.setattr(gateway, "_send", send)
+    try:
+        result = gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    assert len(calls) == 1
+    assert raw == original
+    assert result.model_dump()["highLevelRequirements"] == valid["highLevelRequirements"]
+    assert result.model_dump()["nonFunctionalRequirements"] == valid["nonFunctionalRequirements"]
+    assert result.model_dump()["requirementsToDesignTraceability"] == valid["requirementsToDesignTraceability"]
+    assert any("model field placement" in warning for warning in result.warnings)
+    prompt = json.loads(calls[0])["messages"][0]["content"]
+    assert "Requirements use evidenceStatus, not validationStatus" in prompt
+    assert "Traceability uses validationStatus" in prompt
+    assert "lineOffset belongs to input artifacts only" in prompt
+    validate_result(result, artifacts, context, "Orders")
+
+
+@pytest.mark.parametrize("invalid,detail", [
+    ("status-conflict", "validationStatus"),
+    ("unknown-status", "evidenceStatus"),
+    ("diagram-conflict", "relevantGeneratedDiagrams"),
+    ("duplicate-trace", "relevantGeneratedDiagrams"),
+    ("invalid-diagram-list", "relevantGeneratedDiagrams"),
+    ("unknown-field", "unexpectedField"),
+    ("wrong-offset", "lineOffset"),
+    ("boolean-offset", "lineOffset"),
+    ("unknown-source", "lineOffset"),
+    ("missing-description", "evidenceDescription"),
+])
+def test_gateway_field_placement_repair_rejects_unsafe_data(supporting_response_case, monkeypatch, invalid, detail):
+    config, context, artifacts, raw = supporting_response_case
+    requirement = raw["highLevelRequirements"][0]
+    requirement["validationStatus"] = requirement.pop("evidenceStatus")
+    requirement["relevantGeneratedDiagrams"] = []
+    evidence = requirement["sourceEvidence"][0]
+    evidence["lineOffset"] = 0
+    if invalid == "status-conflict":
+        requirement["evidenceStatus"] = "PARTIALLY_EVIDENCED"
+    elif invalid == "unknown-status":
+        requirement["validationStatus"] = "APPROVED"
+    elif invalid == "diagram-conflict":
+        requirement["relevantGeneratedDiagrams"] = ["conflicting diagram"]
+    elif invalid == "duplicate-trace":
+        raw["requirementsToDesignTraceability"].append(json.loads(json.dumps(raw["requirementsToDesignTraceability"][0])))
+    elif invalid == "invalid-diagram-list":
+        requirement["relevantGeneratedDiagrams"] = "componentDiagram"
+    elif invalid == "unknown-field":
+        requirement["unexpectedField"] = "must not be discarded"
+    elif invalid == "wrong-offset":
+        evidence["lineOffset"] = 99
+    elif invalid == "boolean-offset":
+        evidence["lineOffset"] = False
+    elif invalid == "unknown-source":
+        evidence["sourceName"] = "not-supplied.txt"
+    else:
+        del evidence["evidenceDescription"]
+    original = json.loads(json.dumps(raw))
+    calls = []
+
+    def send(body):
+        calls.append(body)
+        return raw
+
+    gateway = Gateway(config)
+    monkeypatch.setattr(gateway, "_send", send)
+    try:
+        with pytest.raises(GatewayError, match=f"after two correction attempts.*{detail}"):
+            gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    assert len(calls) == 3
+    assert raw == original
+
+
+@pytest.mark.parametrize("line_start", [1, 41])
+def test_gateway_removes_input_offset_without_double_shifting_lines(tmp_path, monkeypatch, line_start):
+    context = input_context()
+    artifacts = [Artifact(sourceType="CODE", sourceName="orders.jsp", filePath="orders.jsp",
+                          content="<p>Order status</p>\n", lineOffset=40)]
+    raw = sample_result("Orders", context, artifacts).model_dump()
+    raw["highLevelRequirements"][0]["sourceEvidence"][0].update(
+        lineOffset=40, lineStart=line_start, lineEnd=line_start,
+    )
+    original = json.loads(json.dumps(raw))
+    gateway = Gateway(settings(tmp_path))
+    monkeypatch.setattr(gateway, "_send", lambda body: raw)
+    try:
+        result = gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    validate_result(result, artifacts, context, "Orders")
+    for collection in (result.highLevelRequirements, result.requirementsToDesignTraceability):
+        evidence = collection[0].sourceEvidence[0]
+        assert evidence.lineStart == evidence.lineEnd == 41
+        assert "lineOffset" not in evidence.model_dump()
+    assert raw == original
+
+
+@pytest.mark.parametrize("corrected", [True, False])
+def test_gateway_corrects_scope_casing_and_required_evidence(supporting_response_case, monkeypatch, corrected):
+    config, context, artifacts, valid = supporting_response_case
+    nonfunctional = json.loads(json.dumps(valid["highLevelRequirements"][0]))
+    nonfunctional["id"] = "NFR-001"
+    nonfunctional["category"] = "Usability"
+    del nonfunctional["capability"]
+    valid["nonFunctionalRequirements"] = [nonfunctional]
+    trace = json.loads(json.dumps(valid["requirementsToDesignTraceability"][0]))
+    trace["requirementId"] = "NFR-001"
+    valid["requirementsToDesignTraceability"].append(trace)
+    validate_result(AnalysisResult.model_validate(valid), artifacts, context, "Orders")
+    invalid = json.loads(json.dumps(valid))
+    scope = invalid["analysisScope"]
+    scope["analyzedsupportingartifacts"] = scope.pop("analyzedSupportingArtifacts")
+    for section in ("highLevelRequirements", "nonFunctionalRequirements"):
+        evidence = invalid[section][0]["sourceEvidence"][0]
+        del evidence["evidenceDescription"]
+        evidence["lineOffset"] = 0
+    original = json.loads(json.dumps(invalid))
+    calls = []
+
+    def send(body):
+        request = json.loads(body)
+        calls.append(request)
+        checklist = request["messages"][0]["content"].split("Output checklist: ", 1)[1]
+        assert "analysisScope.analyzedSupportingArtifacts" in checklist
+        assert "nonempty evidenceDescription" in checklist
+        if len(calls) > 1:
+            feedback = request["messages"][1]["content"].split("Previous response JSON", 1)[0]
+            assert "nonempty evidenceDescription" in feedback
+            assert "lineOffset is input-only" in feedback
+            for section in ("highLevelRequirements", "nonFunctionalRequirements"):
+                assert f"{section}.0.sourceEvidence.0.evidenceDescription: Field required" in feedback
+                assert f"{section}.0.sourceEvidence.0.lineOffset: Extra inputs" not in feedback
+        return valid if corrected and len(calls) == 3 else invalid
+
+    gateway = Gateway(config)
+    monkeypatch.setattr(gateway, "_send", send)
+    try:
+        if corrected:
+            result = gateway.analyze("Orders", context, artifacts)
+            validate_result(result, artifacts, context, "Orders")
+            for section in ("highLevelRequirements", "nonFunctionalRequirements"):
+                assert result.model_dump()[section] == valid[section]
+        else:
+            with pytest.raises(GatewayError, match="after two correction attempts.*evidenceDescription"):
+                gateway.analyze("Orders", context, artifacts)
+    finally:
+        gateway.close()
+    assert len(calls) == 3
+    assert invalid == original
+    for request in calls[1:]:
+        assert request["messages"][1]["content"].endswith(calls[0]["messages"][1]["content"])
+        assert request["model"] == calls[0]["model"]
+        assert request["max_tokens"] == calls[0]["max_tokens"]
 
 
 def test_gateway_correction_includes_invalid_response_and_preserves_input(supporting_response_case, monkeypatch):
@@ -1404,6 +2130,7 @@ def test_request_supplies_required_output_metadata(supporting_response_case):
 @pytest.mark.parametrize("invalid_status", [False, True])
 def test_supporting_metadata_repair_publishes_only_valid_reports(tmp_path, monkeypatch, invalid_status):
     app = create_app(settings(tmp_path, gateway_url="https://synthetic.example/completions"))
+    monkeypatch.setattr(app.state.manager.gateway, "complete_json", SyntheticConsolidationGateway().complete_json)
     calls = []
 
     def send(body):
@@ -1525,6 +2252,7 @@ def test_excel_analysis_correction_publishes_only_validated_reports(
         tmp_path, gateway_url="https://synthetic.example/completions",
         graph_backend="sqlite",
     ))
+    monkeypatch.setattr(app.state.manager.gateway, "complete_json", SyntheticConsolidationGateway().complete_json)
     calls = []
 
     def send(body):
@@ -1566,8 +2294,9 @@ def test_excel_analysis_correction_publishes_only_validated_reports(
             assert zipfile.is_zipfile(io.BytesIO(document.content))
             assert any(
                 "regenerated a model batch" in warning
-                for warning in task["result"]["analysis"]["warnings"]
+                for warning in task["result"]["consolidation_audit"]["originalReviewSources"]
             )
+            assert task["result"]["analysis"]["warnings"] == []
 
 
 def test_child_requirement_cannot_bypass_evidence_validation(tmp_path):
@@ -1812,6 +2541,10 @@ def test_mermaid_rendering_and_word_embedding(tmp_path):
     assert INVALID_DIAGRAM_WARNING in result.warnings
     rendered = render_generated_diagrams(result)
     assert rendered["componentDiagram"].startswith(b"\x89PNG")
+    (tmp_path / "report-diagram.png").write_bytes(rendered["componentDiagram"])
+    consolidated = create_final_document(result, canonical_requirements(result), rendered)
+    (tmp_path / "report-layout.docx").write_bytes(consolidated)
+    assert len(Document(io.BytesIO(consolidated)).inline_shapes) == 1
     data = create_document(result, rendered)
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         assert any(
@@ -1848,8 +2581,9 @@ def test_long_vertical_mermaid_flow_renders_within_local_timeout(tmp_path):
     diagram = result.umlDiagrams.componentDiagram.model_copy(update={"mermaid": source})
     image = render_diagram(diagram)
     assert image.startswith(b"\x89PNG\r\n\x1a\n")
-    assert int.from_bytes(image[16:20], "big") == 1600
-    assert int.from_bytes(image[20:24], "big") > 1600
+    assert 0 < int.from_bytes(image[16:20], "big") <= 2400
+    assert 0 < int.from_bytes(image[20:24], "big") <= 6000
+    assert int.from_bytes(image[20:24], "big") > int.from_bytes(image[16:20], "big")
     assert diagram.mermaid == source
 
 
@@ -1973,7 +2707,8 @@ def test_mermaid_api_path_label_renders_and_embeds_without_changing_source(tmp_p
     rendered = render_generated_diagrams(result)
     image = rendered["useCaseDiagram"]
     assert image.startswith(b"\x89PNG\r\n\x1a\n")
-    assert int.from_bytes(image[16:20], "big") == 1600
+    assert 0 < int.from_bytes(image[16:20], "big") <= 2400
+    assert 0 < int.from_bytes(image[20:24], "big") <= 6000
     assert result.umlDiagrams.useCaseDiagram.mermaid == source
     document = create_document(result, rendered)
     with zipfile.ZipFile(io.BytesIO(document)) as archive:
@@ -2194,7 +2929,7 @@ def test_full_analysis_upload_poll_download_and_reload(tmp_path, monkeypatch):
     monkeypatch.setattr("tip.documents.render_diagram", lambda _: TEST_PNG)
     seen = []
 
-    class TestGateway:
+    class TestGateway(SyntheticConsolidationGateway):
         def analyze(self, target, context, artifacts, coverage=None):
             seen.extend(artifacts)
             return sample_result(target, context, artifacts)
@@ -2253,7 +2988,7 @@ def test_full_analysis_upload_poll_download_and_reload(tmp_path, monkeypatch):
         assert analysis.status_code == 200
         analysis_result = analysis.json()
         assert analysis_result["schemaVersion"] == "2.0"
-        assert analysis_result["requirements"][0]["requirementId"] == "HLR-001"
+        assert analysis_result["requirements"][0]["requirementId"] == "FR-001"
         assert "attachment" in analysis.headers["content-disposition"]
         assert "TIP-Final-Requirements-Orders.json" in analysis.headers["content-disposition"]
         document = client.get(f"/api/v1/tasks/{task_id}/document")
@@ -2329,7 +3064,7 @@ def test_batch_context_validation_with_mixed_inputs(tmp_path, monkeypatch, alter
     monkeypatch.setattr("tip.documents.render_diagram", lambda _: TEST_PNG)
     seen = []
 
-    class TestGateway:
+    class TestGateway(SyntheticConsolidationGateway):
         def analyze(self, target, context, artifacts, coverage=None):
             seen.append((artifacts[0].sourceType, context.supportingInputs.model_dump()))
             result = sample_result(target, context, artifacts)
@@ -2402,7 +3137,7 @@ def test_large_repository_analysis_batches_every_eligible_file(tmp_path):
         "content_lengths": [],
     }
 
-    class CoverageGateway:
+    class CoverageGateway(SyntheticConsolidationGateway):
         def analyze(self, target, context, artifacts, coverage=None):
             code_artifacts = [
                 artifact
@@ -2524,7 +3259,7 @@ def test_uploaded_zip_batches_every_readable_member(tmp_path):
     ))
     seen = []
 
-    class ArchiveGateway:
+    class ArchiveGateway(SyntheticConsolidationGateway):
         def analyze(self, target, context, artifacts, coverage=None):
             seen.extend(item.filePath for item in artifacts if item.sourceType == "CODE")
             return sample_result(target, context, artifacts)
@@ -2543,7 +3278,10 @@ def test_uploaded_zip_batches_every_readable_member(tmp_path):
         assert response.status_code == 202, response.text
         task = wait_task(client, response.json()["task_id"])
         assert task["status"] == "success", task.get("error")
-        assert seen == ["src/orders.py", "src/payments.py"]
+        assert sorted(seen) == ["src/orders.py", "src/payments.py"]
+        assert [item["relativePath"] for item in task["result"]["analysis"]["codebaseInventory"]] == [
+            "src/orders.py", "src/payments.py",
+        ]
         assert task["result"]["files_analyzed"] == 2
         assert task["result"]["repository_coverage"]["analysisBatchCount"] == 2
         assert task["result"]["analysis"]["inputContext"]["inputType"] == "ARCHIVE"
@@ -2558,7 +3296,7 @@ def test_large_artifact_is_split_with_original_line_numbers(tmp_path):
     content = "a = 1\nb = 2\nc = 3\nd = 4\n"
     offsets = []
 
-    class ChunkGateway:
+    class ChunkGateway(SyntheticConsolidationGateway):
         def analyze(self, target, context, artifacts, coverage=None):
             artifact = next(item for item in artifacts if item.sourceType == "CODE")
             offsets.append(artifact.lineOffset)
@@ -2596,7 +3334,7 @@ def test_gateway_504_splits_batches_and_merges_all_results(tmp_path):
     ))
     calls = []
 
-    class SplitGateway:
+    class SplitGateway(SyntheticConsolidationGateway):
         def analyze(self, target, context, artifacts, coverage=None):
             paths = [item.filePath for item in artifacts if item.sourceType == "CODE"]
             calls.append(paths)
@@ -2647,7 +3385,7 @@ def test_gateway_504_splits_a_single_large_file_content_chunk(tmp_path):
     active_lock = threading.Lock()
     two_calls_started = threading.Event()
 
-    class ChunkSplitGateway:
+    class ChunkSplitGateway(SyntheticConsolidationGateway):
         def analyze(self, target, context, artifacts, coverage=None):
             nonlocal active, max_active
             artifact = next(item for item in artifacts if item.sourceType == "CODE")
@@ -2691,8 +3429,16 @@ def test_smallest_batch_504_retries_until_gateway_recovers(tmp_path, monkeypatch
     monkeypatch.setattr("tip.app.mermaid_renderer_issue", lambda: None)
     monkeypatch.setattr("tip.documents.render_diagram", lambda _: TEST_PNG)
     calls = 0
+    generated_documents = []
 
-    class RecoveringGateway:
+    def generate_consolidated_document(result, canonical, rendered_diagrams):
+        document = create_final_document(result, canonical, rendered_diagrams)
+        generated_documents.append(document)
+        return document
+
+    monkeypatch.setattr("tip.service.create_final_document", generate_consolidated_document)
+
+    class RecoveringGateway(SyntheticConsolidationGateway):
         def analyze(self, target, context, artifacts, coverage=None):
             nonlocal calls
             calls += 1
@@ -2719,9 +3465,22 @@ def test_smallest_batch_504_retries_until_gateway_recovers(tmp_path, monkeypatch
         assert final_document.status_code == 200
         assert canonical_json.status_code == 200
         assert qtest_workbook.status_code == 200
+        assert generated_documents == [final_document.content]
+        assert app.state.store.business_document(task_id) is None
+        assert "business_document_url" not in task["result"]
+        assert task["result"]["document_url"] == f"/api/v1/tasks/{task_id}/document"
+        assert client.get(f"/api/v1/tasks/{task_id}/business-document").status_code == 404
+        document = Document(io.BytesIO(final_document.content))
+        headings = [paragraph.text for paragraph in document.paragraphs]
+        assert headings.index("3. Business Capability Summary") < headings.index("6. Traceability")
+        assert "4. Parent and Child Requirements" in headings
+        assert "8. Evidence-Supported UML" in headings
         assert zipfile.is_zipfile(io.BytesIO(final_document.content))
         assert zipfile.is_zipfile(io.BytesIO(qtest_workbook.content))
         assert canonical_json.json()["schemaVersion"] == "2.0"
+        assert canonical_json.json()["requirements"][0]["requirementId"] == "FR-001"
+        assert task["result"]["consolidation_audit"]["candidateMappings"]
+        assert task["result"]["analysis_efficiency"]["modelRequests"] == 4
         with app.state.store.connect() as db:
             assert db.execute(
                 "SELECT count(*) FROM analysis_records WHERE task_id=?", (task_id,)
@@ -2735,7 +3494,7 @@ def test_single_batch_429_fails_fast_and_reduces_parallelism(tmp_path):
     ))
     calls = 0
 
-    class RateLimitedGateway:
+    class RateLimitedGateway(SyntheticConsolidationGateway):
         def analyze(self, target, context, artifacts, coverage=None):
             nonlocal calls
             calls += 1
@@ -2766,7 +3525,7 @@ def test_gateway_exhausted_quota_fails_without_retrying(tmp_path):
     app = create_app(settings(tmp_path, gateway_url="https://gateway.example/completions"))
     calls = 0
 
-    class QuotaGateway:
+    class QuotaGateway(SyntheticConsolidationGateway):
         def analyze(self, target, context, artifacts, coverage=None):
             nonlocal calls
             calls += 1
@@ -2803,7 +3562,7 @@ def test_generic_rate_limit_includes_error_code_without_retrying(tmp_path):
         def release(self, *, success, retry_after=None):
             return None
 
-    class RateLimitedGateway:
+    class RateLimitedGateway(SyntheticConsolidationGateway):
         def analyze(self, target, context, artifacts, coverage=None):
             nonlocal calls
             calls += 1
@@ -2832,7 +3591,7 @@ def test_smallest_batch_504_retry_can_be_cancelled(tmp_path):
     app = create_app(settings(tmp_path, gateway_url="https://gateway.example/completions"))
     gateway_called = threading.Event()
 
-    class UnavailableGateway:
+    class UnavailableGateway(SyntheticConsolidationGateway):
         def analyze(self, target, context, artifacts, coverage=None):
             gateway_called.set()
             raise GatewayError("AI gateway returned HTTP 504", status_code=504)
@@ -2859,12 +3618,121 @@ def test_smallest_batch_504_retry_can_be_cancelled(tmp_path):
         assert client.get(f"/api/v1/tasks/{task_id}/business-document").status_code == 404
 
 
+@pytest.mark.parametrize("repair_succeeds", [True, False])
+def test_review_reference_correction_counts_requests_and_gates_exports(tmp_path, repair_succeeds):
+    app = create_app(settings(tmp_path, gateway_url="https://synthetic.example/completions"))
+    calls = []
+
+    class ReviewCorrectionGateway(SyntheticConsolidationGateway):
+        def analyze(self, target, context, artifacts, coverage=None):
+            result = sample_result(target, context, artifacts, coverage=coverage)
+            result.limitations = ["Business terminology needs review.", "Supporting design documents were not supplied."]
+            return result
+
+        def complete_json(self, system, payload, **kwargs):
+            calls.append(payload)
+            if "candidates" in payload:
+                plan = super().complete_json(system, payload, **kwargs)
+                plan["reviewItems"] = []
+                return plan
+            return {"reviewItems": [{
+                "text": "Business terminology, design documentation, and implementation evidence require review.",
+                "sources": [item["reference"] for item in payload["reviewSources"]],
+            }] if repair_succeeds else []}
+
+    app.state.manager.gateway = ReviewCorrectionGateway()
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/analysis", data={"options": '{"target_application":"Orders"}'},
+            files={"requirements_files": ("requirements.txt", b"Display order status", "text/plain")},
+        )
+        assert response.status_code == 202
+        task_id = response.json()["task_id"]
+        task = wait_task(client, task_id)
+        if repair_succeeds:
+            assert task["status"] == "success", task.get("error")
+            assert len(calls) == 2
+            assert task["result"]["analysis_efficiency"]["modelRequests"] == 3
+            assert task["result"]["consolidation_audit"]["reviewCorrectionAttempts"] == 1
+            assert task["result"]["analysis"]["highLevelRequirements"][0]["id"] == "FR-001"
+        else:
+            assert task["status"] == "failed"
+            assert len(calls) == 3
+            assert "after 2 correction attempts" in task["error"]
+            assert task.get("result") is None
+        for export in ("document", "analysis", "qtest-xlsx", "artifacts.zip"):
+            assert client.get(f"/api/v1/tasks/{task_id}/{export}").status_code == (200 if repair_succeeds else 409)
+
+
+def test_review_reference_correction_stops_before_another_request_when_cancelled(tmp_path):
+    app = create_app(settings(tmp_path, gateway_url="https://synthetic.example/completions"))
+    calls = []
+
+    class CancelledReviewGateway(SyntheticConsolidationGateway):
+        def analyze(self, target, context, artifacts, coverage=None):
+            result = sample_result(target, context, artifacts, coverage=coverage)
+            result.limitations = ["Business terminology needs review."]
+            return result
+
+        def complete_json(self, system, payload, **kwargs):
+            calls.append(payload)
+            if "candidates" not in payload:
+                return {"reviewItems": [{"text": "Evidence needs review.", "sources": [
+                    item["reference"] for item in payload["reviewSources"]
+                ]}]}
+            plan = super().complete_json(system, payload, **kwargs)
+            plan["reviewItems"] = []
+            with app.state.manager.lock:
+                assert len(app.state.manager.events) == 1
+                app.state.manager.cancel(next(iter(app.state.manager.events)))
+            return plan
+
+    app.state.manager.gateway = CancelledReviewGateway()
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/analysis", data={"options": '{"target_application":"Orders"}'},
+            files={"requirements_files": ("requirements.txt", b"Display order status", "text/plain")},
+        )
+        assert response.status_code == 202
+        task_id = response.json()["task_id"]
+        assert wait_task(client, task_id)["status"] == "cancelled"
+        assert len(calls) == 1
+        for export in ("document", "analysis", "qtest-xlsx", "artifacts.zip"):
+            assert client.get(f"/api/v1/tasks/{task_id}/{export}").status_code == 409
+
+
+def test_invalid_final_consolidation_publishes_no_exports(tmp_path):
+    app = create_app(settings(tmp_path, gateway_url="https://synthetic.example/completions"))
+
+    class InvalidConsolidationGateway(SyntheticConsolidationGateway):
+        analyze = staticmethod(sample_result)
+
+        def complete_json(self, system, payload, **kwargs):
+            plan = super().complete_json(system, payload, **kwargs)
+            plan["capabilities"] = []
+            return plan
+
+    app.state.manager.gateway = InvalidConsolidationGateway()
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/analysis", data={"options": '{"target_application":"Orders"}'},
+            files={"requirements_files": ("requirements.txt", b"Display order status", "text/plain")},
+        )
+        assert response.status_code == 202
+        task_id = response.json()["task_id"]
+        task = wait_task(client, task_id)
+        assert task["status"] == "failed"
+        assert "every candidate exactly once" in task["error"]
+        for export in ("document", "analysis", "qtest-xlsx"):
+            assert client.get(f"/api/v1/tasks/{task_id}/{export}").status_code == 409
+
+
 def test_supporting_only_does_not_claim_implementation(tmp_path):
     app = create_app(settings(
         tmp_path, gateway_url="https://gateway.example/completions",
         graph_backend="sqlite",
     ))
-    app.state.manager.gateway = type("TestGateway", (), {
+    app.state.manager.gateway = type("TestGateway", (SyntheticConsolidationGateway,), {
         "analyze": staticmethod(sample_result)
     })()
     with TestClient(app) as client:
@@ -2882,7 +3750,11 @@ def test_supporting_only_does_not_claim_implementation(tmp_path):
         assert task["status"] == "success", task.get("error")
         analysis = task["result"]["analysis"]
         assert analysis["highLevelRequirements"][0]["implementationEvidenceStatus"] == "IMPLEMENTATION_NOT_EVIDENCED"
-        assert any("No code implementation" in warning for warning in analysis["warnings"])
+        assert any(
+            "No code implementation" in warning
+            for warning in task["result"]["consolidation_audit"]["originalReviewSources"]
+        )
+        assert analysis["warnings"] == []
 
 
 def test_failed_model_and_cancel_never_publish_documents(tmp_path):
@@ -2890,7 +3762,7 @@ def test_failed_model_and_cancel_never_publish_documents(tmp_path):
     waiting = threading.Event()
     release = threading.Event()
 
-    class TestGateway:
+    class TestGateway(SyntheticConsolidationGateway):
         def analyze(self, target, context, artifacts, coverage=None):
             waiting.set()
             release.wait(timeout=5)
@@ -2945,7 +3817,7 @@ def test_missing_system_prompt_is_reported_before_analysis_submission(tmp_path, 
 def test_file_not_found_failure_reports_only_missing_basename(tmp_path):
     app = create_app(settings(tmp_path, gateway_url="https://gateway.example/completions"))
 
-    class MissingFileGateway:
+    class MissingFileGateway(SyntheticConsolidationGateway):
         def analyze(self, target, context, artifacts, coverage=None):
             raise FileNotFoundError(2, "No such file or directory", str(tmp_path / "request.json"))
 
@@ -2966,7 +3838,7 @@ def test_file_not_found_failure_reports_only_missing_basename(tmp_path):
 def test_remote_protocol_failure_reports_actionable_connectivity_error(tmp_path, caplog):
     app = create_app(settings(tmp_path, gateway_url="https://gateway.example/completions"))
 
-    class DisconnectedGateway:
+    class DisconnectedGateway(SyntheticConsolidationGateway):
         def analyze(self, target, context, artifacts, coverage=None):
             raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
 
@@ -3016,7 +3888,7 @@ def test_existing_rag_selects_actual_indexed_code_not_summary(tmp_path, monkeypa
 def test_schema_failure_is_explicit_and_never_produces_a_document(tmp_path):
     app = create_app(settings(tmp_path, gateway_url="https://gateway.example/completions"))
 
-    class InvalidGateway:
+    class InvalidGateway(SyntheticConsolidationGateway):
         def analyze(self, target, context, artifacts, coverage=None):
             result = sample_result(target, context, artifacts)
             result.highLevelRequirements[0].sourceEvidence[0].filePath = "invented.py"

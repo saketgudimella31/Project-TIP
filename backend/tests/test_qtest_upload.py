@@ -1,3 +1,4 @@
+import html
 import io
 import json
 from unittest.mock import Mock
@@ -34,6 +35,199 @@ WORKBOOK_FIELDS = FIELDS + [
         "Evidence Status", "Source Reference", "Implementation Verified", "Review Required", "Project Details",
     ])
 ]
+
+
+def test_application_catalog_uses_exact_active_field_and_all_pages(monkeypatch):
+    requests = []
+    first_page = [{"label": f"Inactive {index}", "value": index, "is_active": False} for index in range(100)]
+    first_page[0] = {"label": "APM0001453|ERESXPRESS|ACH", "value": 71, "is_active": True}
+
+    def handle(request):
+        requests.append(request)
+        assert request.method == "GET"
+        assert request.url.host == "qtest.example"
+        assert request.headers["Authorization"] == "Bearer synthetic-token"
+        if request.url.path.endswith("/settings/requirements/fields"):
+            return httpx.Response(200, json=[
+                {"id": 800, "label": "Application (unused)", "is_active": True},
+                {"id": 801, "label": "Application", "is_active": False},
+                {"id": 802, "label": "Application", "is_active": True,
+                 "links": [{"rel": "allowed-values", "href": "https://qtest.example/api/v3/fields/requirements/299/allowed-values?page=1&pageSize=100"}]},
+            ])
+        assert request.url.path == "/api/v3/fields/requirements/299/allowed-values"
+        assert request.url.params["pageSize"] == "100"
+        return httpx.Response(200, json=first_page if request.url.params["page"] == "1" else [
+            {"label": "APM0001144|FSAMS|DOMESTIC", "value": "72", "is_active": True},
+            {"label": "Unnamed status", "value": 73},
+            {"label": "Not boolean", "value": 74, "is_active": "true"},
+            {"label": "   ", "value": 75, "is_active": True},
+        ])
+
+    client = httpx.Client
+    monkeypatch.setattr(qtest.httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs))
+    result = qtest.list_qtest_applications("https://qtest.example", 232, "synthetic-token")
+    assert result == {"project_id": 232, "field_id": 802, "applications": [
+        {"label": "APM0001144|FSAMS|DOMESTIC", "value": "72"},
+        {"label": "APM0001453|ERESXPRESS|ACH", "value": "71"},
+    ]}
+    assert len(requests) == 3
+
+
+@pytest.mark.parametrize("count", [0, 1, 100, 101])
+def test_application_catalog_uses_inline_values_without_global_lookup(monkeypatch, count):
+    requests = []
+    values = [{"label": f"Application {index}", "value": index, "is_active": True} for index in range(count)]
+
+    def handle(request):
+        requests.append(request)
+        assert request.url.path == "/api/v3/projects/232/settings/requirements/fields"
+        return httpx.Response(200, json=[{
+            "id": 40911, "label": "Application", "is_active": True,
+            "allowed_values": values + [
+                {"label": "Inactive", "value": 1000, "is_active": False},
+                {"label": "Unknown status", "value": 1001},
+                {"label": " ", "value": 1002, "is_active": True},
+            ],
+        }])
+
+    client = httpx.Client
+    monkeypatch.setattr(qtest.httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs))
+    result = qtest.list_qtest_applications("https://qtest.example", 232, "synthetic-token")
+    assert result["field_id"] == 40911
+    assert len(result["applications"]) == count
+    assert all(item["label"].startswith("Application ") for item in result["applications"])
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("outcome", [
+    "field-denied", "inactive-field", "unknown-field-status", "ambiguous-field", "invalid-json",
+    "invalid-list", "later-page-denied", "repeated-page", "invalid-value", "exact-full-page",
+])
+def test_application_catalog_rejects_incomplete_or_ambiguous_results(monkeypatch, outcome):
+    requests = []
+    values = [{"label": f"Application {index}", "value": index, "is_active": True} for index in range(100)]
+
+    def handle(request):
+        requests.append(request)
+        assert request.method == "GET"
+        if request.url.path.endswith("/settings/requirements/fields"):
+            if outcome == "field-denied":
+                return httpx.Response(403, text="private-response-body")
+            fields = [{"id": 299, "label": "Application", "is_active": True, "links": [{
+                "rel": "allowed-values", "href": "/api/v3/fields/requirements/299/allowed-values",
+            }]}]
+            if outcome == "inactive-field":
+                fields[0]["is_active"] = False
+            elif outcome == "unknown-field-status":
+                del fields[0]["is_active"]
+            elif outcome == "ambiguous-field":
+                fields.append({"id": 300, "label": "Application", "is_active": True})
+            return httpx.Response(200, json=fields)
+        if outcome == "invalid-json":
+            return httpx.Response(200, text="private-response-body")
+        if outcome == "invalid-list":
+            return httpx.Response(200, json={"items": values})
+        if outcome == "invalid-value":
+            return httpx.Response(200, json=[{**values[0], "value": None}])
+        if request.url.params["page"] == "1" or outcome == "repeated-page":
+            return httpx.Response(200, json=values)
+        if outcome == "later-page-denied":
+            return httpx.Response(403, text="private-response-body")
+        return httpx.Response(200, json=[])
+
+    client = httpx.Client
+    monkeypatch.setattr(qtest.httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs))
+    if outcome == "exact-full-page":
+        result = qtest.list_qtest_applications("https://qtest.example", 232, "synthetic-token")
+        assert len(result["applications"]) == 100
+        assert len(requests) == 3
+    else:
+        with pytest.raises(qtest.QTestError) as error:
+            qtest.list_qtest_applications("https://qtest.example", 232, "synthetic-token")
+        assert "private-response-body" not in str(error.value)
+        assert "synthetic-token" not in str(error.value)
+        assert len(requests) <= 3
+
+
+@pytest.mark.parametrize("inline", [True, False])
+def test_application_catalog_lists_duplicate_active_names_without_picking_an_id(monkeypatch, inline):
+    label = "APM0001453|ERESXPRESS|ACH"
+    first_page = [{"label": label, "value": 71, "is_active": True}] + [
+        {"label": f"Inactive {index}", "value": index, "is_active": False} for index in range(99)
+    ]
+    second_page = [
+        {"label": label, "value": 72, "is_active": True},
+        {"label": label.lower(), "value": 73, "is_active": True},
+        {"label": " " + label + " ", "value": 71, "is_active": True},
+        {"label": "Active unique", "value": 74, "is_active": True},
+        {"label": "Active unique", "value": 999, "is_active": False},
+        {"label": "Active unique", "value": 1000, "is_active": "true"},
+        {"label": "Unknown", "value": 1001},
+    ]
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        assert request.method == "GET"
+        if request.url.path.endswith("/settings/requirements/fields"):
+            field = {"id": 40911, "label": "Application", "is_active": True}
+            if inline:
+                field["allowed_values"] = first_page + second_page
+            else:
+                field["links"] = [{"rel": "allowed-values", "href": "/api/v3/fields/requirements/299/allowed-values"}]
+            return httpx.Response(200, json=[field])
+        return httpx.Response(200, json=first_page if request.url.params["page"] == "1" else second_page)
+
+    client = httpx.Client
+    monkeypatch.setattr(qtest.httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs))
+    result = qtest.list_qtest_applications("https://qtest.example", 232, "synthetic-token")
+    assert result["applications"] == [
+        {"label": "Active unique", "value": "74"}, {"label": label, "value": None},
+    ]
+    assert len(calls) == (1 if inline else 3)
+
+
+def test_application_catalog_deduplication_does_not_weaken_upload_mapping():
+    label = "APM0001453|ERESXPRESS|ACH"
+    fields = [{"id": 40911, "label": "Application", "is_active": True, "allowed_values": [
+        {"label": label, "value": 71, "is_active": True},
+        {"label": label, "value": 72, "is_active": True},
+    ]}]
+    with pytest.raises(qtest.QTestError, match="does not allow"):
+        qtest._properties(fields, {
+            **requirement("HLR-001"), "qtest_fields": {"Application": label},
+        })
+
+
+@pytest.mark.parametrize("href", [
+    None,
+    "https://untrusted.example/api/v3/fields/requirements/299/allowed-values",
+    "http://qtest.example/api/v3/fields/requirements/299/allowed-values",
+    "https://qtest.example:8443/api/v3/fields/requirements/299/allowed-values",
+    "https://user:password@qtest.example/api/v3/fields/requirements/299/allowed-values",
+    "/api/v3/projects/999/settings/requirements/fields/299/allowed-values",
+    "/api/v3/fields/requirements/299/allowed-values?redirect=https://untrusted.example",
+    "/api/v3/fields/requirements/299/allowed-values#fragment",
+    "/api/v3/fields/requirements/299/allowed-values?page=1&page=2",
+    "/api/v3/fields/requirements/299/allowed-values?page=bad",
+    "/api/v3/fields/requirements/299/allowed-values%2fother",
+])
+def test_application_catalog_rejects_untrusted_or_missing_link(monkeypatch, href):
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        assert request.url.path == "/api/v3/projects/232/settings/requirements/fields"
+        return httpx.Response(200, json=[{
+            "id": 40911, "label": "Application", "is_active": True,
+            "links": [] if href is None else [{"rel": "allowed-values", "href": href}],
+        }])
+
+    client = httpx.Client
+    monkeypatch.setattr(qtest.httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs))
+    with pytest.raises(qtest.QTestError, match="allowed-values link"):
+        qtest.list_qtest_applications("https://qtest.example", 232, "synthetic-token")
+    assert len(requests) == 1
 
 
 def workbook(records):
@@ -89,8 +283,9 @@ def screenshot_field_definitions():
 @pytest.mark.parametrize("priority", ["Must have", "Should have", "Nice to Have", "Low", "Medium", "High"])
 @pytest.mark.parametrize("kind", ["FUNCTIONAL", "NON_FUNCTIONAL"])
 @pytest.mark.parametrize("testable", [True, False])
+@pytest.mark.parametrize("omit_unmapped", [False, True])
 def test_api_maps_supplied_labels_and_preserves_metadata_without_setting_system_ids(
-    tmp_path, monkeypatch, priority, kind, testable,
+    tmp_path, monkeypatch, priority, kind, testable, omit_unmapped,
 ):
     fields = screenshot_field_definitions()
     record = {
@@ -117,7 +312,7 @@ def test_api_maps_supplied_labels_and_preserves_metadata_without_setting_system_
     use_qtest_server(monkeypatch, handler)
     result = qtest.upload_requirements(
         Store(tmp_path / "tip.sqlite"), "https://qtest.example", "task", 232,
-        "synthetic-token", parsed, 42, preserve_unmapped=True,
+        "synthetic-token", parsed, 42, preserve_unmapped=not omit_unmapped, omit_unmapped=omit_unmapped,
     )
     assert result["success"] and result["created"] == [{"requirement_id": "HLR-001", "qtest_id": "10001"}]
     assert parsed == original
@@ -136,6 +331,10 @@ def test_api_maps_supplied_labels_and_preserves_metadata_without_setting_system_
     assert 863 not in properties
     assert all(field_id not in properties for field_id in (743, 751, 757))
     assert "Amount &lt; 10 &amp; customer O&#x27;Reilly" in properties[101]
+    if omit_unmapped:
+        assert properties[101] == html.escape(parsed[0]["qtest_fields"]["Description"]).replace("\n", "<br/>")
+        assert "omitted from qTest" in result["warnings"][0]
+        return
     assert "Requirement ID: HLR-001" in properties[101]
     assert "Source Reference: source&lt;&amp;&gt;.txt" in properties[101]
     assert "Requirement Level: Parent" in properties[101]
@@ -144,6 +343,144 @@ def test_api_maps_supplied_labels_and_preserves_metadata_without_setting_system_
     assert "Review Required: Yes" in properties[101]
     assert result["warnings"] and "Requirement ID" in result["warnings"][0]
     assert all(item["field_id"] in {field["id"] for field in fields} for item in payload["properties"])
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+@pytest.mark.parametrize("option_code", [71, "71"])
+def test_field_mapping_respects_qtest_option_cardinality(multiple, option_code):
+    fields = [{
+        "id": 40911, "label": "Application", "is_active": True, "constrained": True,
+        "multiple": multiple, "attribute_type": "ArrayNumber" if multiple else "Number",
+        "allowed_values": [{"label": "Application A", "value": option_code, "is_active": True}],
+    }]
+    record = {**requirement("HLR-001"), "qtest_fields": {"Application": "Application A"}}
+    assert qtest._properties(fields, record) == [{
+        "field_id": 40911, "field_value": "[71]" if multiple else "71",
+    }]
+
+
+def test_field_mapping_accepts_null_options_for_free_text():
+    fields = [{"id": 40843, "label": "Description", "constrained": False, "allowed_values": None}]
+    record = {**requirement("HLR-001"), "qtest_fields": {"Description": "Description only"}}
+    assert qtest._properties(fields, record) == [{"field_id": 40843, "field_value": "Description only"}]
+
+
+@pytest.mark.parametrize("source_mode", ["inline", "linked", "paged"])
+@pytest.mark.parametrize("multiple", [False, True])
+def test_upload_resolves_linked_application_values_before_creating(tmp_path, monkeypatch, source_mode, multiple):
+    fields = screenshot_field_definitions()
+    fields[0]["allowed_values"] = None
+    application = fields[4]
+    application.update(multiple=multiple, attribute_type="ArrayNumber" if multiple else "Number", constrained=True)
+    options = [
+        {"label": "APM0001144", "value": 70, "is_active": False},
+        {"label": "APM0001144", "value": 72, "is_active": "true"},
+        {"label": "APM0001144", "value": 73},
+        {"label": "APM0001144", "value": 71, "is_active": True},
+    ]
+    del application["allowed_values"]
+    if source_mode == "inline":
+        application["allowed_values"] = options
+    application["links"] = [{
+        "rel": "allowed-values", "href": "/api/v3/fields/requirements/299/allowed-values",
+    }]
+    record = requirement("HLR-001")
+    parsed = qtest.workbook_requirements(workbook([record]), [record])
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if request.url.path.endswith("/settings/requirements/fields"):
+            return httpx.Response(200, json=fields)
+        if request.url.path.endswith("/299/allowed-values"):
+            if source_mode == "paged" and request.url.params["page"] == "1":
+                return httpx.Response(200, json=[
+                    {"label": f"Inactive {index}", "value": index, "is_active": False}
+                    for index in range(100)
+                ])
+            return httpx.Response(200, json=options)
+        assert request.method == "POST"
+        payload = json.loads(request.content)
+        properties = {item["field_id"]: item["field_value"] for item in payload["properties"]}
+        if properties[523] != ("[71]" if multiple else "71"):
+            return httpx.Response(400, json={"message": "Invalid Application field value"})
+        assert properties[101] == html.escape(parsed[0]["qtest_fields"]["Description"]).replace("\n", "<br/>")
+        return httpx.Response(201, json={"id": 10001})
+
+    use_qtest_server(monkeypatch, handler)
+    result = qtest.upload_requirements(
+        Store(tmp_path / "tip.sqlite"), "https://qtest.example", "task", 232,
+        "synthetic-token", parsed, 42, omit_unmapped=True,
+    )
+    assert result["success"]
+    get_count = {"inline": 1, "linked": 2, "paged": 3}[source_mode]
+    assert [request.method for request in requests] == ["GET"] * get_count + ["POST"]
+    if source_mode != "inline":
+        assert dict(requests[1].url.params) == {"page": "1", "pageSize": "100"}
+    assert requests[-1].url.params["parentId"] == "42"
+
+
+@pytest.mark.parametrize("failure", [
+    "unsafe-link", "empty", "inactive", "missing-active", "string-active", "ambiguous",
+    "later-http", "repeated-page", "invalid-json", "invalid-list", "invalid-option", "malformed-inline",
+])
+def test_upload_blocks_unusable_linked_options_before_any_create(tmp_path, monkeypatch, failure):
+    fields = screenshot_field_definitions()
+    application = fields[4]
+    del application["allowed_values"]
+    application["links"] = [{
+        "rel": "allowed-values", "href": "/api/v3/fields/requirements/299/allowed-values",
+    }]
+    if failure == "unsafe-link":
+        application["links"][0]["href"] = "https://untrusted.example/api/v3/fields/requirements/299/allowed-values"
+    if failure == "malformed-inline":
+        application["allowed_values"] = {"label": "APM0001144", "value": 71}
+    records = [requirement("HLR-001"), requirement("HLR-002")]
+    parsed = qtest.workbook_requirements(workbook(records), records)
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        assert request.method == "GET"
+        assert request.url.host == "qtest.example"
+        if request.url.path.endswith("/settings/requirements/fields"):
+            return httpx.Response(200, json=fields)
+        assert request.url.path.endswith("/299/allowed-values")
+        if failure in {"later-http", "repeated-page"}:
+            if failure == "later-http" and request.url.params["page"] == "2":
+                return httpx.Response(403, json={"message": "Forbidden"})
+            return httpx.Response(200, json=[
+                {"label": "APM0001144" if index == 0 else f"Other {index}", "value": index, "is_active": True}
+                for index in range(100)
+            ])
+        if failure == "invalid-json":
+            return httpx.Response(200, text="not json")
+        if failure == "invalid-list":
+            return httpx.Response(200, json={"values": []})
+        values = [{"label": "APM0001144", "value": 71, "is_active": True}]
+        if failure == "empty":
+            values = []
+        elif failure == "inactive":
+            values[0]["is_active"] = False
+        elif failure == "missing-active":
+            del values[0]["is_active"]
+        elif failure == "string-active":
+            values[0]["is_active"] = "true"
+        elif failure == "ambiguous":
+            values.append({"label": " apm0001144 ", "value": 72, "is_active": True})
+        elif failure == "invalid-option":
+            values[0]["value"] = True
+        return httpx.Response(200, json=values)
+
+    use_qtest_server(monkeypatch, handler)
+    with pytest.raises(qtest.QTestError):
+        qtest.upload_requirements(
+            Store(tmp_path / "tip.sqlite"), "https://qtest.example", "task", 232,
+            "synthetic-token", parsed, 42, omit_unmapped=True,
+        )
+    assert all(request.method == "GET" for request in requests)
+    assert len(requests) == (1 if failure in {"unsafe-link", "malformed-inline"}
+                             else 3 if failure in {"later-http", "repeated-page"} else 2)
 
 
 @pytest.mark.parametrize("message,category,hint", [
@@ -414,7 +751,8 @@ def test_resolve_qtest_module_url_rejects_invalid_destination_without_requests(m
 
 @pytest.mark.parametrize("problem", [None, "missing-option", "ambiguous-option", "ambiguous-id", "missing-value",
                                      "blank-priority", "blank-priority-no-definition"])
-def test_observed_core_properties_use_exact_project_values(problem):
+@pytest.mark.parametrize("omit_unmapped", [False, True])
+def test_observed_core_properties_use_exact_project_values(problem, omit_unmapped):
     records = [requirement("HLR-001")]
     records[0]["description"] = 'Amount < 10 & customer "A"'
     if problem in {"blank-priority", "blank-priority-no-definition"}:
@@ -440,9 +778,9 @@ def test_observed_core_properties_use_exact_project_values(problem):
         observed[0]["properties"] = [field for field in observed[0]["properties"] if field["field_name"] != "Priority"]
     if problem not in {None, "blank-priority", "blank-priority-no-definition"}:
         with pytest.raises(qtest.QTestError, match="[Nn]o requirements were uploaded"):
-            qtest._observed_core_properties(observed, parsed)
+            qtest._observed_core_properties(observed, parsed, omit_unmapped=omit_unmapped)
         return
-    result = qtest._observed_core_properties(observed, parsed)
+    result = qtest._observed_core_properties(observed, parsed, omit_unmapped=omit_unmapped)
     values = {item["field_id"]: item["field_value"] for item in result[0]}
     expected = {
         207: "509", 313: "83", 419: "907", 523: "[61]", 631: "73",
@@ -452,11 +790,16 @@ def test_observed_core_properties_use_exact_project_values(problem):
     assert {key: value for key, value in values.items() if key != 101} == expected
     assert "Do not copy" not in values[101]
     assert "&lt;" in values[101] and "&amp;" in values[101]
-    assert "Requirement ID:" in values[101]
+    if omit_unmapped:
+        assert values[101] == html.escape(parsed[0]["qtest_fields"]["Description"]).replace("\n", "<br/>")
+    else:
+        assert "Requirement ID:" in values[101]
 
 
 @pytest.mark.parametrize("problem", [None, "missing-option", "changed-field", "discovery-forbidden",
-                                     "blank-priority", "blank-priority-required"])
+                                     "blank-priority", "blank-priority-required", "beyond-limit", "exact-pages",
+                                     "later-forbidden", "later-invalid-json", "later-invalid-shape",
+                                     "repeated-page", "later-ambiguous"])
 def test_observed_fields_fallback_maps_all_core_fields_before_writing(tmp_path, monkeypatch, problem):
     records = [requirement("HLR-001"), requirement("HLR-002")]
     if problem in {"blank-priority", "blank-priority-required"}:
@@ -474,6 +817,9 @@ def test_observed_fields_fallback_maps_all_core_fields_before_writing(tmp_path, 
         parsed[1]["qtest_fields"]["Status"] = "Approved"
     requests = []
     saved = {}
+    scanned_pages = []
+    paginated = problem in {"beyond-limit", "exact-pages", "later-forbidden", "later-invalid-json",
+                            "later-invalid-shape", "repeated-page", "later-ambiguous"}
 
     def handler(request):
         requests.append(request)
@@ -483,6 +829,13 @@ def test_observed_fields_fallback_maps_all_core_fields_before_writing(tmp_path, 
             return httpx.Response(200, json={"id": 69})
         if request.method == "POST":
             payload = json.loads(request.content)
+            if paginated:
+                assert scanned_pages == list(range(1, 8 if problem == "exact-pages" else 7))
+                assert request.url.params["parentId"] == "69"
+                values = {field["field_id"]: field["field_value"] for field in payload["properties"]}
+                assert values[523] == "[61]"
+                source = next(item for item in parsed if item["name"] == payload["name"])
+                assert values[101] == html.escape(source["qtest_fields"]["Description"]).replace("\n", "<br/>")
             blank_priority = problem in {"blank-priority", "blank-priority-required"} and payload["name"] == "HLR-001"
             values = {field["field_id"]: field["field_value"] for field in payload["properties"]}
             assert len(values) == (5 if blank_priority else 6)
@@ -500,19 +853,45 @@ def test_observed_fields_fallback_maps_all_core_fields_before_writing(tmp_path, 
             if problem == "changed-field":
                 record["properties"][-1]["field_value"] = "changed"
             return httpx.Response(200, json=record)
+        if paginated:
+            assert request.method == "GET" and request.url.path == "/api/v3/projects/71/requirements"
+            assert request.url.params["size"] == "100"
+            page = int(request.url.params["page"])
+            scanned_pages.append(page)
+            assert page <= 7
+            if page == 6 and problem == "later-forbidden":
+                return httpx.Response(403)
+            if page == 6 and problem == "later-invalid-json":
+                return httpx.Response(200, text="invalid")
+            if page == 6 and problem == "later-invalid-shape":
+                return httpx.Response(200, json={"unexpected": []})
+            if page == 7 and problem == "exact-pages":
+                return httpx.Response(200, json=[])
+            properties = [dict(field) for field in observed[0]["properties"]]
+            if page < 6:
+                properties[4].update(field_value="[99]", field_value_name="[APM0099999|Other app]")
+            if page == 7 and problem == "later-ambiguous":
+                properties[4]["field_value"] = "[62]"
+            size = 100 if page < 6 or (page == 6 and problem in {"exact-pages", "later-ambiguous"}) else 1
+            offset = 0 if problem == "repeated-page" else (page - 1) * 100
+            return httpx.Response(200, json=[{"id": offset + index + 1, "properties": properties} for index in range(size)])
         return httpx.Response(403 if problem == "discovery-forbidden" else 200, json=observed)
 
     use_qtest_server(monkeypatch, handler)
     store = Store(tmp_path / "tip.sqlite")
-    if problem in {"missing-option", "discovery-forbidden"}:
+    if problem in {"missing-option", "discovery-forbidden", "later-forbidden", "later-invalid-json",
+                   "later-invalid-shape", "repeated-page", "later-ambiguous"}:
         with pytest.raises(qtest.QTestError, match="[Nn]o requirements were uploaded"):
             qtest.upload_requirements(store, "https://qtest.example", "task", 71, "synthetic-token",
-                                      parsed, 69, preserve_unmapped=True, allow_observed_fields=True)
+                                      parsed, 69, preserve_unmapped=not paginated, omit_unmapped=paginated, allow_observed_fields=True)
         assert not any(request.method == "POST" for request in requests)
+        if paginated:
+            expected_pages = 2 if problem == "repeated-page" else (7 if problem == "later-ambiguous" else 6)
+            assert scanned_pages == list(range(1, expected_pages + 1))
         return
     result = qtest.upload_requirements(store, "https://qtest.example", "task", 71, "synthetic-token",
-                                      parsed, 69, preserve_unmapped=True, allow_observed_fields=True)
-    successful = problem in {None, "blank-priority"}
+                                      parsed, 69, preserve_unmapped=not paginated, omit_unmapped=paginated, allow_observed_fields=True)
+    successful = problem in {None, "blank-priority", "beyond-limit", "exact-pages"}
     assert result["success"] == successful
     assert len(result["created"]) == (2 if successful else 0)
     assert len([request for request in requests if request.method == "POST"]) == (2 if successful else 1)
@@ -1354,11 +1733,13 @@ def test_endpoint_requires_confirmation_and_does_not_expose_tokens(tmp_path, mon
 @pytest.mark.parametrize("fields_status,use_defaults,use_observed", [
     (200, False, False), (403, False, False), (403, True, False), (403, False, True), (200, False, True),
 ])
-def test_dashboard_session_publishes_generated_report_without_reentering_token(tmp_path, monkeypatch, fields_status, use_defaults, use_observed):
+@pytest.mark.parametrize("omit_unmapped", [False, True])
+def test_dashboard_session_publishes_generated_report_without_reentering_token(tmp_path, monkeypatch, fields_status, use_defaults, use_observed, omit_unmapped):
     app = create_app(Settings(_env_file=None, data_dir=tmp_path, qtest_base_url="https://qtest.example"))
     task = app.state.store.create({"kind": "analysis"})
     records = [requirement("REQ-1"), requirement("REQ-1.1", "REQ-1")]
     app.state.store.complete(task["task_id"], {}, b"", canonical_json=json.dumps({"requirements": records}).encode(), qtest_xlsx=workbook(records))
+    parsed = qtest.workbook_requirements(workbook(records), records)
     requests = []
 
     def handler(request):
@@ -1390,6 +1771,9 @@ def test_dashboard_session_publishes_generated_report_without_reentering_token(t
         payload = json.loads(request.content)
         description = next(item["field_value"] for item in payload["properties"] if item["field_id"] == 1)
         assert "It works" in description
+        if omit_unmapped:
+            source = next(item for item in parsed if item["name"] == payload["name"])
+            assert description == html.escape(source["qtest_fields"][source["qtest_description_label"]]).replace("\n", "<br/>")
         return httpx.Response(201, json={"id": len(requests)})
 
     with TestClient(app) as client:
@@ -1412,6 +1796,14 @@ def test_dashboard_session_publishes_generated_report_without_reentering_token(t
             assert client.post(path, json={**body, "allow_project_defaults": True}).status_code == 502
             assert client.post(path, json={**body, "preserve_unmapped": False}).status_code == 502
             assert len(requests) == 1
+        if omit_unmapped:
+            body.pop("preserve_unmapped", None)
+            body["omit_unmapped"] = True
+            assert client.post(path, json={**body, "omit_unmapped": "true"}).status_code == 422
+            assert client.post(path, json={**body, "preserve_unmapped": True}).status_code == 502
+            assert len(requests) == 1
+        assert client.post(path, json={**body, "application_reference_url": "https://qtest.example/api/v3/projects/232/requirements/81"}).status_code == 422
+        assert len(requests) == 1
         response = client.post(path, json=body)
         if fields_status == 403 and not (use_defaults or use_observed):
             assert response.status_code == 502 and "HTTP 403" in response.text
@@ -1437,6 +1829,7 @@ def test_dashboard_session_publishes_generated_report_without_reentering_token(t
             assert len([request for request in requests if request.method == "POST"]) == 2
         assert "private-token" not in response.text
         assert client.get("/api/v1/connections").json()["qtest_connected"]
+        assert client.get("/api/v1/connections").json()["qtest_module_id"] == 5
         client.delete("/api/v1/connections/qtest")
         request_count = len(requests)
         assert client.post(path, json=body).status_code == 400

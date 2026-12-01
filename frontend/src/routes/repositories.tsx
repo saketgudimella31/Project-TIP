@@ -1,4 +1,4 @@
-import { createFileRoute } from '@tanstack/react-router'
+import { createFileRoute, Navigate } from '@tanstack/react-router'
 import { RequirementsPanel } from './requirements'
 
 export const Route = createFileRoute('/repositories')({
@@ -11,8 +11,10 @@ export const Route = createFileRoute('/repositories')({
 function Repositories() {
   const { task } = Route.useSearch()
   const navigate = Route.useNavigate()
+  if (task) return <Navigate to="/requirements" search={{ task }} replace />
   return <RequirementsPanel
-    taskId={task}
-    onTaskChange={(taskId) => navigate({ search: { task: taskId } })}
+    onTaskChange={(taskId, automatically) => {
+      void navigate({ to: '/requirements', search: { task: taskId, download: automatically || undefined } })
+    }}
   />
 }

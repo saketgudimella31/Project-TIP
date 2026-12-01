@@ -8,7 +8,7 @@ import subprocess
 import logging
 import sqlite3
 import zipfile
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -71,6 +71,7 @@ class QTestUploadRequest(BaseModel):
     preserve_unmapped: bool = Field(default=False, strict=True)
     allow_project_defaults: bool = Field(default=False, strict=True)
     allow_observed_fields: bool = Field(default=False, strict=True)
+    omit_unmapped: bool = Field(default=False, strict=True)
 
 
 class QTestNativeRequest(BaseModel):
@@ -82,6 +83,11 @@ class QTestNativeRequest(BaseModel):
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     config = settings or Settings()
+    platform_app = None
+    if config.platform_enabled:
+        from .platform import create_platform_app
+
+        platform_app = create_platform_app(config)
     graph_path = config.data_dir / ("code.kuzu" if config.graph_backend == "kuzu" else "code-graph.sqlite3")
     graph = CodeGraph(graph_path, config.graph_backend)
     knowledge = LocalKnowledge(
@@ -105,7 +111,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app):
         store.recover()
         try:
-            yield
+            async with AsyncExitStack() as stack:
+                if platform_app is not None:
+                    await stack.enter_async_context(platform_app.router.lifespan_context(platform_app))
+                yield
         finally:
             qtest_browser.close()
             manager.close()
@@ -120,6 +129,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.knowledge = knowledge
     app.state.connections = sessions
     app.state.qtest_browser = qtest_browser
+    app.state.platform = platform_app
+    if platform_app is not None:
+        app.mount("/platform", platform_app)
     app.include_router(connection_router(sessions, qtest_browser.disconnect))
 
     @app.exception_handler(RequestValidationError)
@@ -166,6 +178,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "status": "healthy" if sqlite_connected and graph_connected and not prompt_issue else "degraded",
             "services": {
                 "storage": True, "local_retrieval": True,
+                "platform_enabled": platform_app is not None,
                 "task_queue": True,
                 "graph_service": graph_connected,
                 "sqlite_connected": sqlite_connected,
@@ -188,6 +201,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def configuration():
         prompt_issue = prompt_file_issue()
         return {
+            "platform_enabled": platform_app is not None,
+            "platform_api_prefix": "/platform/api/v1" if platform_app is not None else None,
             "gateway_configured": bool(config.gateway_url),
             "gateway_auth_configured": sessions.gateway is not None if config.require_connection_sessions else config.gateway_auth_configured,
             "analysis_prompts_configured": prompt_issue is None,
@@ -422,6 +437,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 **({"preserve_unmapped": True} if body.preserve_unmapped else {}),
                 **({"allow_project_defaults": True} if body.allow_project_defaults else {}),
                 **({"allow_observed_fields": True} if body.allow_observed_fields else {}),
+                **({"omit_unmapped": True} if body.omit_unmapped else {}),
             )
         except QTestError as error:
             raise HTTPException(502, str(error)) from None

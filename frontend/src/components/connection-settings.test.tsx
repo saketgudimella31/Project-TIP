@@ -19,7 +19,7 @@ it('shows unknown status after a failed refresh and recovers without resending c
   vi.mocked(requirementsApi.connections).mockRejectedValue(new Error('Network Error'))
   await act(async () => { await client.invalidateQueries() })
   await waitFor(() => expect(screen.queryAllByText('Verified connection')).toHaveLength(0))
-  expect(screen.queryByText('Authenticated for project 7')).toBeNull()
+  expect(within(screen.getByRole('form', { name: 'qTest connection' })).queryByText('Connected')).toBeNull()
   expect(screen.getAllByText('Connection status unknown; refresh failed.')).toHaveLength(3)
   for (const button of screen.getAllByRole('button', { name: /Verify and connect|Disconnect/ })) {
     expect(button).toBeDisabled()
@@ -36,9 +36,37 @@ it('shows unknown status after a failed refresh and recovers without resending c
 function dashboard(status = disconnected) {
   vi.spyOn(requirementsApi, 'connections').mockResolvedValue(status)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><ConnectionSettings /></QueryClientProvider>)
+  render(<QueryClientProvider client={client}><ConnectionSettings services={['gateway', 'qtest', 'jira']} /></QueryClientProvider>)
   return client
 }
+
+it('defaults to AI Gateway when no service selection is supplied', async () => {
+  vi.spyOn(requirementsApi, 'connections').mockResolvedValue(disconnected)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<QueryClientProvider client={client}><ConnectionSettings /></QueryClientProvider>)
+  expect(await screen.findByRole('form', { name: 'AI Gateway connection' })).toBeVisible()
+  expect(screen.queryByRole('form', { name: 'Jira connection' })).toBeNull()
+  expect(screen.queryByRole('form', { name: 'qTest connection' })).toBeNull()
+})
+
+it('connects embedded Jira without submitting or nesting the analysis form', async () => {
+  const submitAnalysis = vi.fn((event) => event.preventDefault())
+  vi.spyOn(requirementsApi, 'connections').mockResolvedValue(disconnected)
+  vi.spyOn(requirementsApi, 'connectJira').mockResolvedValue({ ...disconnected, jira_connected: true })
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<QueryClientProvider client={client}><form aria-label="Analysis" onSubmit={submitAnalysis}>
+    <ConnectionSettings services={['jira']} embedded />
+  </form></QueryClientProvider>)
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Verify and connect' })).toBeEnabled())
+  expect(screen.getByRole('form', { name: 'Analysis' }).querySelector('form')).toBeNull()
+  expect(screen.queryByRole('heading', { name: 'Jira' })).toBeNull()
+  expect(screen.queryByText('Optional', { exact: true })).toBeNull()
+  fireEvent.change(screen.getByLabelText('Jira API token or personal access token'), { target: { value: 'private-pat' } })
+  fireEvent.keyDown(screen.getByLabelText('Jira API token or personal access token'), { key: 'Enter' })
+  await waitFor(() => expect(requirementsApi.connectJira).toHaveBeenCalledExactlyOnceWith('', 'private-pat'))
+  expect(submitAnalysis).not.toHaveBeenCalled()
+  expect(screen.getByLabelText('Jira API token or personal access token')).toHaveValue('')
+})
 
 it('connects with the backend default without a dashboard model selector and clears credentials', async () => {
   vi.spyOn(window, 'confirm').mockReturnValue(true)
@@ -53,7 +81,7 @@ it('connects with the backend default without a dashboard model selector and cle
   expect(screen.queryByRole('combobox')).toBeNull()
   expect(screen.queryByLabelText('Model for connection verification')).toBeNull()
   expect(modelProfiles).not.toHaveBeenCalled()
-  expect(screen.getByText(/only in the repository wizard, Step 3: Model settings/)).toBeVisible()
+  expect(screen.queryByText(/Step 3: Model settings/)).toBeNull()
   expect(screen.queryByText(/Finact/)).toBeNull()
   fireEvent.change(screen.getByLabelText('App consumer key'), { target: { value: 'private-consumer' } })
   fireEvent.change(screen.getByLabelText('AppConsumerSecret'), { target: { value: 'private-hmac' } })
@@ -67,6 +95,32 @@ it('connects with the backend default without a dashboard model selector and cle
   fireEvent.click(within(form).getByRole('button', { name: 'Disconnect AI Gateway' }))
   await waitFor(() => expect(requirementsApi.disconnect).toHaveBeenCalledWith('gateway'))
   await waitFor(() => expect(within(form).queryByText('Verified connection')).toBeNull())
+})
+
+it.each([
+  { projectId: 17, moduleId: 83 },
+  { projectId: 941, moduleId: null },
+])('uses session-provided qTest project and destination values: %j', async ({ projectId, moduleId }) => {
+  const connected = { ...disconnected, qtest_connected: true, qtest_project_id: projectId, qtest_module_id: moduleId }
+  const client = dashboard(connected)
+  const form = screen.getByRole('form', { name: 'qTest connection' })
+  expect(await within(form).findByText('Connected')).toBeVisible()
+  expect(within(form).getByText(`Project ${projectId}`, { exact: true })).toBeVisible()
+  expect(within(form).queryByLabelText('Saved destination')).toBeNull()
+  expect(client.getQueryData<ConnectionStatus>(['connections'])?.qtest_module_id).toBe(moduleId)
+  expect(screen.getByLabelText('qTest project ID')).toHaveValue(String(projectId))
+  expect(screen.getByLabelText('qTest API token')).toBeVisible()
+  expect(form.querySelector('details')).toBeNull()
+  expect(screen.getByLabelText('qTest project ID')).toBeVisible()
+  expect(screen.getByLabelText('qTest API token')).toHaveValue('')
+  const refreshed = {
+    ...connected, qtest_project_id: projectId + 1, qtest_module_id: null,
+  }
+  vi.mocked(requirementsApi.connections).mockResolvedValue(refreshed)
+  await act(async () => client.setQueryData(['connections'], refreshed))
+  expect(await within(form).findByText(`Project ${projectId + 1}`, { exact: true })).toBeVisible()
+  expect(screen.getByLabelText('qTest project ID')).toHaveValue(String(projectId + 1))
+  expect(client.getQueryData<ConnectionStatus>(['connections'])?.qtest_module_id).toBeNull()
 })
 
 it('validates numeric qTest project IDs and displays rejected credentials without marking success', async () => {
@@ -86,31 +140,36 @@ it('validates numeric qTest project IDs and displays rejected credentials withou
   expect(within(form).queryByRole('button', { name: 'Disconnect qTest' })).toBeNull()
 })
 
-it('shows only a URL destination field before connecting and retains it through verification', async () => {
+it('keeps a normal visible form and enables destination editing after connecting', async () => {
   const connected = { ...disconnected, qtest_connected: true, qtest_project_id: 71, qtest_module_id: null }
   const resolver = vi.spyOn(requirementsApi, 'resolveQtestModule')
   vi.spyOn(requirementsApi, 'connectQtest').mockResolvedValue(connected)
   dashboard()
+  const form = screen.getByRole('form', { name: 'qTest connection' })
+  await waitFor(() => expect(within(form).getByRole('button', { name: 'Verify and connect' })).toBeEnabled())
+  expect(screen.getByLabelText('qTest URL')).toBeVisible()
+  expect(screen.getByLabelText('qTest URL')).toBeDisabled()
+  expect(screen.getByLabelText('qTest project ID')).toBeVisible()
+  expect(screen.getByLabelText('qTest API token')).toBeVisible()
+  fireEvent.change(screen.getByLabelText('qTest project ID'), { target: { value: '71' } })
+  fireEvent.change(screen.getByLabelText('qTest API token'), { target: { value: 'test-token' } })
+  fireEvent.submit(form)
+  expect(await within(form).findByText('Connected')).toBeVisible()
+  expect(screen.getByLabelText('qTest API token')).toBeVisible()
+  expect(screen.getByLabelText('qTest API token')).toHaveValue('')
+  expect(screen.getByLabelText('qTest project ID')).toHaveValue('71')
   const source = screen.getByLabelText('qTest URL')
   const button = screen.getByRole('button', { name: 'Resolve and save module' })
-  expect(source).toBeVisible()
-  const reminder = 'Resolve and save the module before proceeding with the qTest import.'
+  const reminder = 'Saving a destination does not upload requirements.'
   expect(screen.getByText(reminder)).toBeVisible()
   expect(source).toHaveAccessibleDescription(reminder)
   expect(button).toHaveAccessibleDescription(reminder)
   expect(screen.queryByLabelText('Numeric ID type')).not.toBeInTheDocument()
   expect(screen.queryByLabelText('Module ID (optional)')).not.toBeInTheDocument()
   expect(button).toBeDisabled()
-  await waitFor(() => expect(source).toBeEnabled())
   const url = 'https://qtest.example/api/v3/projects/71/modules/69'
   fireEvent.change(source, { target: { value: url } })
-  fireEvent.click(button)
-  fireEvent.keyDown(source, { key: 'Enter' })
-  expect(resolver).not.toHaveBeenCalled()
-  fireEvent.change(screen.getByLabelText('qTest project ID'), { target: { value: '71' } })
-  fireEvent.change(screen.getByLabelText('qTest API token'), { target: { value: 'test-token' } })
-  fireEvent.submit(screen.getByRole('form', { name: 'qTest connection' }))
-  await waitFor(() => expect(button).toBeEnabled())
+  expect(button).toBeEnabled()
   expect(source).toHaveValue(url)
   expect(resolver).not.toHaveBeenCalled()
 })
@@ -137,7 +196,9 @@ it.each([69, null])('resolves and saves the destination %s using the connected s
   await act(async () => finish({ project_id: 71, module_id: moduleId, module_name: 'Destination', source_id: 81, source_type: 'requirement', connection: updated }))
   expect(screen.getByLabelText('qTest project ID')).toHaveValue('71')
   expect(client.getQueryData(['connections'])).toEqual(updated)
-  expect(screen.getByText(moduleId === null ? 'Saved destination: Requirements / Project root' : 'Saved destination: module 69')).toBeVisible()
+  expect(screen.queryByLabelText('Saved destination')).toBeNull()
+  expect(screen.getByText('qTest destination updated.')).toBeVisible()
+  expect(source).toBeVisible()
   expect(upload).not.toHaveBeenCalled()
   expect(connect).not.toHaveBeenCalled()
   expect(screen.getByLabelText('qTest API token')).toHaveValue('')
@@ -146,7 +207,7 @@ it.each([69, null])('resolves and saves the destination %s using the connected s
 it('keeps the saved destination on lookup failure and refuses a different unconnected project', async () => {
   const connected = { ...disconnected, qtest_connected: true, qtest_project_id: 71, qtest_module_id: 12 }
   const resolver = vi.spyOn(requirementsApi, 'resolveQtestModule').mockRejectedValue(new Error('qTest requirement lookup returned HTTP 404.'))
-  dashboard(connected)
+  const client = dashboard(connected)
   const source = screen.getByLabelText('qTest URL')
   await waitFor(() => expect(source).toBeEnabled())
   fireEvent.change(source, { target: { value: '81' } })
@@ -164,7 +225,33 @@ it('keeps the saved destination on lookup failure and refuses a different unconn
   await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('HTTP 404'))
   await waitFor(() => expect(screen.getByRole('button', { name: 'Resolve and save module' })).toBeEnabled())
   expect(resolver).toHaveBeenCalledExactlyOnceWith(71, url)
-  expect(screen.getByText('Saved destination: module 12')).toBeVisible()
+  expect(client.getQueryData<ConnectionStatus>(['connections'])?.qtest_module_id).toBe(12)
+})
+
+it.each(['auto', 'basic'] as const)('accepts a Jira service-account username with %s authentication', async (method) => {
+  vi.spyOn(requirementsApi, 'connectJira').mockResolvedValue({ ...disconnected, jira_connected: true, jira_auth_method: method })
+  dashboard({ ...disconnected, jira_auth_method: method })
+  const form = screen.getByRole('form', { name: 'Jira connection' })
+  await waitFor(() => expect(within(form).getByRole('button', { name: 'Verify and connect' })).toBeEnabled())
+  const account = screen.getByLabelText('Jira service-account name')
+  expect(account).toHaveAttribute('type', 'text')
+  expect(screen.queryByLabelText(/Jira email/)).toBeNull()
+  if (method === 'basic') expect(account).toBeRequired()
+  fireEvent.change(account, { target: { value: 'svc_tip' } })
+  fireEvent.change(screen.getByLabelText('Jira API token or personal access token'), { target: { value: 'private-token' } })
+  expect(form).toBeValid()
+  fireEvent.submit(form)
+  await waitFor(() => expect(requirementsApi.connectJira).toHaveBeenCalledExactlyOnceWith('svc_tip', 'private-token'))
+  expect(await within(form).findByText('Verified connection')).toBeVisible()
+  expect(screen.getByLabelText('Jira API token or personal access token')).toHaveValue('')
+})
+
+it('blocks Jira verification when the backend base URL is missing', async () => {
+  dashboard({ ...disconnected, jira_configured: false })
+  const form = screen.getByRole('form', { name: 'Jira connection' })
+  expect(await within(form).findByText('Jira server not configured. Set TIP_JIRA_BASE_URL.')).toBeVisible()
+  expect(within(form).getByRole('button', { name: 'Verify and connect' })).toBeDisabled()
+  expect(within(form).getByLabelText('Jira API token or personal access token')).toBeDisabled()
 })
 
 it('uses configured Bearer Jira authentication and a valid connection query function', async () => {
@@ -172,6 +259,7 @@ it('uses configured Bearer Jira authentication and a valid connection query func
   dashboard({ ...disconnected, jira_auth_method: 'bearer' })
   await screen.findByText('Bearer/PAT authentication is configured.', { exact: false })
   expect(screen.queryByLabelText(/Jira email/)).toBeNull()
+  expect(screen.queryByLabelText('Jira service-account name')).toBeNull()
   fireEvent.change(screen.getByLabelText('Jira API token or personal access token'), { target: { value: 'private-pat' } })
   fireEvent.submit(screen.getByRole('form', { name: 'Jira connection' }))
   await waitFor(() => expect(requirementsApi.connectJira).toHaveBeenCalledWith('', 'private-pat'))
@@ -187,7 +275,7 @@ it.each([
   vi.spyOn(requirementsApi, 'connectQtest').mockResolvedValue({
     ...disconnected, qtest_connected: true, qtest_project_id: projectId, qtest_module_id: expectedModule,
   })
-  dashboard({
+  const client = dashboard({
     ...disconnected, qtest_connected: savedProject !== null, qtest_project_id: savedProject, qtest_module_id: savedModule,
   })
   const form = screen.getByRole('form', { name: 'qTest connection' })
@@ -197,6 +285,5 @@ it.each([
   fireEvent.change(screen.getByLabelText('qTest API token'), { target: { value: 'test-token' } })
   fireEvent.submit(form)
   await waitFor(() => expect(requirementsApi.connectQtest).toHaveBeenCalledExactlyOnceWith(projectId, 'test-token', expectedModule))
-  expect(await screen.findByText(expectedModule === null
-    ? 'Saved destination: Requirements / Project root' : `Saved destination: module ${expectedModule}`)).toBeVisible()
+  await waitFor(() => expect(client.getQueryData<ConnectionStatus>(['connections'])?.qtest_module_id).toBe(expectedModule))
 })

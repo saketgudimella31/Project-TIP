@@ -15,8 +15,28 @@ tree-sitter-javascript<0.26,>=0.25
 tree-sitter-typescript<0.24,>=0.23
 loguru<1,>=0.7
 
+[browser]
+playwright<2,>=1.50
+
 [graph]
 kuzu<0.12,>=0.11.3
+
+[platform]
+SQLAlchemy[asyncio]<2.1,>=2.0.36
+alembic<2,>=1.14
+aioodbc<0.6,>=0.5
+pyodbc<6,>=5.2
+sqlparse<1,>=0.5.3
+PyYAML<7,>=6
+
+[platform-test]
+aiosqlite<1,>=0.20
+pytest-asyncio<2,>=0.25
+ruff<1,>=0.11
+mypy<2,>=1.15
+types-PyYAML<7,>=6
+types-defusedxml<1,>=0.7
+types-openpyxl<4,>=3.1
 
 [semantic]
 sentence-transformers<6,>=5

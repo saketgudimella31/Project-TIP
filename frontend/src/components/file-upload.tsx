@@ -1,4 +1,4 @@
-import { useRef } from 'react'
+import { useRef, type ReactNode } from 'react'
 import { FileCheck2, Upload, X, type LucideIcon } from 'lucide-react'
 import { Button } from './ui/button'
 
@@ -10,13 +10,15 @@ interface FileUploadProps {
   accept?: string
   folder?: boolean
   compact?: boolean
+  showUpload?: boolean
+  children?: ReactNode
   files: File[]
   icon: LucideIcon
   onChange: (files: File[]) => void
 }
 
 export function FileUpload({
-  id, title, action, formats, accept, folder, compact = false, files, icon: Icon, onChange,
+  id, title, action, formats, accept, folder, compact = false, showUpload = true, children, files, icon: Icon, onChange,
 }: FileUploadProps) {
   const input = useRef<HTMLInputElement>(null)
   return (
@@ -31,7 +33,7 @@ export function FileUpload({
             {formats && <p className="mt-1 text-xs text-muted-foreground">{formats}</p>}
           </div>
         </div>
-        <input
+        {showUpload && <input
           ref={input}
           id={id}
           className="hidden"
@@ -44,8 +46,8 @@ export function FileUpload({
             onChange(Array.from(event.target.files ?? []))
             event.target.value = ''
           }}
-        />
-        <Button
+        />}
+        {showUpload && <Button
           type="button"
           variant="outline"
           size={compact ? 'sm' : 'default'}
@@ -53,8 +55,9 @@ export function FileUpload({
           onClick={() => input.current?.click()}
         >
           <Upload className="mr-2 h-4 w-4" aria-hidden="true" />{action}
-        </Button>
+        </Button>}
       </div>
+      {children && <div className="mt-4">{children}</div>}
       {files.length > 0 && (
         <div className="mt-3 space-y-2">
           <div className="flex items-center justify-between gap-2">
