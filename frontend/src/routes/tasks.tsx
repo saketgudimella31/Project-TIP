@@ -97,13 +97,13 @@ export function Tasks() {
         <table className="w-full min-w-[850px] text-left text-sm">
           <caption className="sr-only">Saved tasks and their outputs</caption>
           <thead className="bg-secondary/50">
-            <tr>{['Task name', 'Created', 'Status / progress', 'Output', 'Actions'].map((label) => (
+            <tr>{['Task name', 'Type', 'Created', 'Status / progress', 'Output', 'Actions'].map((label) => (
               <th key={label} scope="col" className="px-4 py-3 font-semibold">{label}</th>
             ))}</tr>
           </thead>
           <tbody className="divide-y">
-            {tasks.isPending && <tr><td colSpan={5} className="p-10 text-center" role="status">Loading tasks...</td></tr>}
-            {tasks.data && allTasks.length === 0 && <tr><td colSpan={5} className="p-10 text-center">No tasks found</td></tr>}
+            {tasks.isPending && <tr><td colSpan={6} className="p-10 text-center" role="status">Loading tasks...</td></tr>}
+            {tasks.data && allTasks.length === 0 && <tr><td colSpan={6} className="p-10 text-center">No tasks found</td></tr>}
             {allTasks.map((task) => <tr key={task.task_id} className="align-top">
               <th scope="row" className="max-w-xs break-words px-4 py-4 font-medium">
                 <span className="line-clamp-2" title={task.task_name ?? task.metadata?.target_application ?? task.task_id}>
@@ -115,6 +115,8 @@ export function Tasks() {
                   {task.error && <p className="mt-2 whitespace-pre-wrap break-words text-destructive">{task.error}</p>}
                 </details>
               </th>
+              <td className="px-4 py-4">{task.metadata?.kind === 'analysis' ? 'Requirements'
+                : task.metadata?.kind === 'ingest' ? 'Repository indexing' : 'Document processing'}</td>
               <td className="whitespace-nowrap px-4 py-4">
                 <time dateTime={task.created_at}>{new Date(task.created_at).toLocaleString()}</time>
               </td>

@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Supporting Evidence - New UI Preview</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+            background: #f5f5f5;
+            padding: 40px 20px;
+        }
+        
+        .container {
+            max-width: 900px;
+            margin: 0 auto;
+            background: white;
+            border-radius: 8px;
+            padding: 32px;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+        }
+        
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 24px;
+            padding-bottom: 16px;
+            border-bottom: 1px solid #e5e5e5;
+        }
+        
+        h1 {
+            font-size: 20px;
+            font-weight: 600;
+            color: #1a1a1a;
+        }
+        
+        .view-selector {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+        
+        .view-selector label {
+            font-size: 14px;
+            color: #666;
+            font-weight: 500;
+        }
+        
+        .view-selector select {
+            padding: 6px 12px;
+            border: 1px solid #d0d0d0;
+            border-radius: 4px;
+            font-size: 14px;
+            background: white;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        
+        .view-selector select:hover {
+            border-color: #0066cc;
+        }
+        
+        .view-selector select:focus {
+            outline: none;
+            border-color: #0066cc;
+            box-shadow: 0 0 0 2px rgba(0, 102, 204, 0.1);
+        }
+        
+        .sections-container {
+            border: 1px solid #e5e5e5;
+            border-radius: 8px;
+            overflow: hidden;
+            background: white;
+        }
+        
+        .section {
+            border-bottom: 1px solid #e5e5e5;
+        }
+        
+        .section:last-child {
+            border-bottom: none;
+        }
+        
+        .section-header {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 12px 16px;
+            cursor: pointer;
+            user-select: none;
+            transition: background-color 0.2s;
+            border: none;
+            width: 100%;
+            background: white;
+            text-align: left;
+        }
+        
+        .section-header:hover {
+            background-color: rgba(0, 102, 204, 0.04);
+        }
+        
+        .section-header:focus {
+            outline: none;
+        }
+        
+        .chevron {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            width: 20px;
+            height: 20px;
+            transition: transform 0.2s;
+            color: #999;
+            font-size: 16px;
+            line-height: 1;
+        }
+        
+        .chevron.expanded {
+            transform: rotate(90deg);
+        }
+        
+        .section-title {
+            font-size: 14px;
+            font-weight: 600;
+            color: #1a1a1a;
+            flex: 1;
+        }
+        
+        .section-subtitle {
+            font-size: 12px;
+            color: #999;
+        }
+        
+        .section-content {
+            display: none;
+            padding: 16px;
+            background: rgba(0, 102, 204, 0.02);
+            border-top: 1px solid #e5e5e5;
+            gap: 12px;
+            animation: slideDown 0.2s ease-out;
+        }
+        
+        .section-content.show {
+            display: flex;
+            flex-direction: column;
+        }
+        
+        @keyframes slideDown {
+            from {
+                opacity: 0;
+                transform: translateY(-10px);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+        
+        .file-info {
+            font-size: 14px;
+            color: #666;
+            padding: 8px 0;
+            border-top: 1px solid rgba(0, 102, 204, 0.1);
+            padding-top: 12px;
+            font-weight: 500;
+        }
+        
+        .button-group {
+            display: flex;
+            gap: 8px;
+            margin-top: 12px;
+        }
+        
+        .button {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 10px 16px;
+            border: 1px solid #d0d0d0;
+            border-radius: 4px;
+            background: white;
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s;
+            color: #1a1a1a;
+            min-width: 140px;
+            justify-content: center;
+        }
+        
+        .button:hover {
+            border-color: #0066cc;
+            color: #0066cc;
+        }
+        
+        .button.primary {
+            background: #0066cc;
+            border-color: #0066cc;
+            color: white;
+        }
+        
+        .button.primary:hover {
+            background: #0052a3;
+            border-color: #0052a3;
+        }
+        
+        .radio-group {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 12px;
+        }
+        
+        .radio-label {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 6px 12px;
+            border: 1px solid #d0d0d0;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 13px;
+            font-weight: 500;
+            transition: all 0.2s;
+            background: white;
+            color: #1a1a1a;
+        }
+        
+        .radio-label input {
+            margin: 0;
+            cursor: pointer;
+        }
+        
+        .radio-label:hover {
+            border-color: #0066cc;
+        }
+        
+        .radio-label input:checked + span {
+            background: #0066cc;
+            color: white;
+            border-color: #0066cc;
+            padding: 4px 8px;
+            border-radius: 2px;
+            font-weight: 600;
+            margin-left: -4px;
+            margin-right: 0;
+        }
+        
+        input[type="radio"] {
+            appearance: none;
+            -webkit-appearance: none;
+            width: 0;
+            height: 0;
+            margin: 0;
+            padding: 0;
+        }
+        
+        .connect-btn {
+            margin-top: 8px;
+        }
+        
+        .description {
+            font-size: 12px;
+            color: #999;
+            line-height: 1.4;
+            margin-top: 4px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>Supporting evidence</h1>
+            <div class="view-selector">
+                <label for="view-mode">View:</label>
+                <select id="view-mode">
+                    <option value="compact">Compact</option>
+                    <option value="expanded">Expanded</option>
+                </select>
+            </div>
+        </div>
+        
+        <div class="sections-container">
+            <!-- Design Documents Section -->
+            <div class="section">
+                <button class="section-header" onclick="toggleSection(this)">
+                    <span class="chevron">▶</span>
+                    <div>
+                        <div class="section-title">Design Documents</div>
+                        <div class="section-subtitle" style="display: block;">DOCX, PDF, TXT, MD</div>
+                    </div>
+                </button>
+                <div class="section-content">
+                    <div class="file-info">Supported: DOCX, PDF, TXT, MD • Max 50 MB per file</div>
+                    <div class="button-group">
+                        <button class="button primary">📤 Upload</button>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- Requirements Section -->
+            <div class="section">
+                <button class="section-header" onclick="toggleSection(this)">
+                    <span class="chevron">▶</span>
+                    <div>
+                        <div class="section-title">Requirements</div>
+                        <div class="section-subtitle" style="display: block;">XLSX, XLS, TXT, MD</div>
+                    </div>
+                </button>
+                <div class="section-content">
+                    <div class="file-info">Supported: XLSX, XLS, TXT, MD • Max 50 MB per file</div>
+                    <div class="button-group">
+                        <button class="button primary">📤 Upload</button>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- Jira Stories Section -->
+            <div class="section">
+                <button class="section-header" onclick="toggleSection(this)">
+                    <span class="chevron">▶</span>
+                    <div>
+                        <div class="section-title">Jira Stories</div>
+                        <div class="section-subtitle" style="display: block;">Local or Jira</div>
+                    </div>
+                </button>
+                <div class="section-content">
+                    <div class="radio-group">
+                        <label class="radio-label">
+                            <input type="radio" name="jira-source" value="local" checked onchange="updateJiraContent()">
+                            <span>📁 Local</span>
+                        </label>
+                        <label class="radio-label">
+                            <input type="radio" name="jira-source" value="jira" onchange="updateJiraContent()">
+                            <span>🔗 Jira</span>
+                        </label>
+                    </div>
+                    
+                    <div class="file-info" id="jira-info">
+                        Supported: JSON, TXT, MD • Max 50 MB per file
+                    </div>
+                    
+                    <div class="button-group">
+                        <div id="local-button" style="display: flex;">
+                            <button class="button primary">📤 Upload</button>
+                        </div>
+                        <div id="jira-button" style="display: none;">
+                            <button class="button primary">🔗 Connect Account</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <script>
+        function toggleSection(headerButton) {
+            const section = headerButton.closest('.section');
+            const content = section.querySelector('.section-content');
+            const chevron = headerButton.querySelector('.chevron');
+            const subtitle = headerButton.querySelector('.section-subtitle');
+            
+            const isExpanded = content.classList.contains('show');
+            
+            // Close all other sections
+            document.querySelectorAll('.section-content.show').forEach(c => {
+                if (c !== content) {
+                    c.classList.remove('show');
+                    c.closest('.section').querySelector('.chevron').classList.remove('expanded');
+                    c.closest('.section').querySelector('.section-subtitle').style.display = 'block';
+                }
+            });
+            
+            // Toggle current section
+            if (isExpanded) {
+                content.classList.remove('show');
+                chevron.classList.remove('expanded');
+                subtitle.style.display = 'block';
+            } else {
+                content.classList.add('show');
+                chevron.classList.add('expanded');
+                subtitle.style.display = 'none';
+            }
+        }
+        
+        function updateJiraContent() {
+            const source = document.querySelector('input[name="jira-source"]:checked').value;
+            const infoDiv = document.getElementById('jira-info');
+            const localBtn = document.getElementById('local-button');
+            const jiraBtn = document.getElementById('jira-button');
+            
+            if (source === 'jira') {
+                infoDiv.textContent = 'Fetch up to 20 Jira stories by issue key';
+                localBtn.style.display = 'none';
+                jiraBtn.style.display = 'flex';
+            } else {
+                infoDiv.textContent = 'Supported: JSON, TXT, MD • Max 50 MB per file';
+                localBtn.style.display = 'flex';
+                jiraBtn.style.display = 'none';
+            }
+        }
+        
+        // Auto-expand first section on load
+        document.addEventListener('DOMContentLoaded', () => {
+            const firstSection = document.querySelector('.section-header');
+            if (firstSection) {
+                firstSection.click();
+            }
+        });
+    </script>
+</body>
+</html>

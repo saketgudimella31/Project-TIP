@@ -425,6 +425,12 @@ def test_application_catalog_rejects_incomplete_or_ambiguous_results(monkeypatch
         result = qtest.list_qtest_applications("https://qtest.example", 232, "synthetic-token")
         assert len(result["applications"]) == 100
         assert len(requests) == 3
+    elif outcome == "field-denied":
+        # 403 on field-settings now allows graceful fallback to manual entry
+        result = qtest.list_qtest_applications("https://qtest.example", 232, "synthetic-token")
+        assert result["applications"] == []
+        assert result["field_id"] is None
+        assert len(requests) == 1
     else:
         with pytest.raises(qtest.QTestError) as error:
             qtest.list_qtest_applications("https://qtest.example", 232, "synthetic-token")

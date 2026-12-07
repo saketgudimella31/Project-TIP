@@ -567,7 +567,7 @@ def list_qtest_applications(base_url: str, project_id: int, token: str, *, audit
         timeout=30, follow_redirects=False,
         headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
     ) as client:
-        def read_array(path, params=None):
+        def read_array(path, params=None, allow_403_fallback=False):
             try:
                 response = qtest_request(
                     client, "GET", f"{server}{path}", params=params, audit=audit,
@@ -575,6 +575,9 @@ def list_qtest_applications(base_url: str, project_id: int, token: str, *, audit
                 )
             except httpx.RequestError as error:
                 raise QTestError("Could not reach qTest to load application names.") from error
+            # If access to field definitions is denied, return empty list to allow manual entry
+            if response.status_code == 403 and allow_403_fallback:
+                return []
             if response.status_code != 200:
                 raise QTestError(f"qTest application lookup returned HTTP {response.status_code} at {path}.")
             try:
@@ -585,7 +588,10 @@ def list_qtest_applications(base_url: str, project_id: int, token: str, *, audit
                 raise QTestError("qTest application lookup returned an invalid list.")
             return data
 
-        fields = read_array(f"/api/v3/projects/{project_id}/settings/requirements/fields")
+        fields = read_array(f"/api/v3/projects/{project_id}/settings/requirements/fields", allow_403_fallback=True)
+        # If access denied, return empty application list to allow manual entry
+        if not fields:
+            return {"project_id": project_id, "field_id": None, "applications": []}
         matches = [field for field in fields
                    if field.get("is_active") is True and isinstance(field.get("label"), str)
                    and field["label"].strip().casefold() == "application"]

@@ -14,6 +14,7 @@ interface FileUploadProps {
   folder?: boolean
   compact?: boolean
   showUpload?: boolean
+  ribbonMode?: boolean
   children?: ReactNode
   files: File[]
   icon: LucideIcon
@@ -21,9 +22,55 @@ interface FileUploadProps {
 }
 
 export function FileUpload({
-  id, title, action, formats, guidance, maxFileBytes, accept, folder, compact = false, showUpload = true, children, files, icon: Icon, onChange,
+  id, title, action, formats, guidance, maxFileBytes, accept, folder, compact = false, showUpload = true, ribbonMode = false, children, files, icon: Icon, onChange,
 }: FileUploadProps) {
   const input = useRef<HTMLInputElement>(null)
+  
+  if (ribbonMode) {
+    return (
+      <div className="flex items-center gap-2">
+        <input
+          ref={input}
+          id={id}
+          className="hidden"
+          type="file"
+          aria-label={title}
+          multiple
+          accept={accept}
+          {...(folder ? { webkitdirectory: '', directory: '' } : {})}
+          onChange={(event) => {
+            onChange(Array.from(event.target.files ?? []))
+            event.target.value = ''
+          }}
+        />
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="h-7 gap-1.5 px-2"
+          onClick={() => input.current?.click()}
+        >
+          <Upload className="h-3 w-3" aria-hidden="true" />
+          <span className="text-xs">{action}</span>
+        </Button>
+        {files.length > 0 && (
+          <div className="inline-flex items-center gap-1">
+            <FileCheck2 className="h-3 w-3 text-green-600" aria-hidden="true" />
+            <span className="text-xs text-green-600 font-medium">{files.length} file{files.length !== 1 ? 's' : ''}</span>
+            <button
+              type="button"
+              className="ml-1 text-muted-foreground hover:text-destructive"
+              aria-label={`Clear ${title.toLowerCase()}`}
+              onClick={() => onChange([])}
+            >
+              <X className="h-3 w-3" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+      </div>
+    )
+  }
+
   return (
     <section className={`rounded-lg border border-dashed bg-background ${compact ? 'p-3' : 'p-4'}`}>
       <div className={compact ? 'flex flex-wrap items-center justify-between gap-3' : ''}>

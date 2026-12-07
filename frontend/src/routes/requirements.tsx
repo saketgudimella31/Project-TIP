@@ -1299,9 +1299,9 @@ export function RequirementsPanel({
                           applications...
                         </p>
                       ) : applications.isError ? (
-                        <p className="text-xs text-muted-foreground">
-                          Enter the application name manually.
-                        </p>
+                        <ErrorNotice title="Application names unavailable" variant="warning" details={errorMessage(applications.error)}>
+                          <p>You can still enter the official application name manually. Check qTest access or use the refresh button to try again.</p>
+                        </ErrorNotice>
                       ) : (
                         applications.isSuccess && (
                           <p
@@ -1476,7 +1476,7 @@ export function RequirementsPanel({
                   <Input
                     id="temperature"
                     type="number"
-                    step="0.01"
+                    step="any"
                     min={
                       selectedModel
                         ?.temperature_min
@@ -1504,9 +1504,8 @@ export function RequirementsPanel({
                           event.target
                             .value === ''
                             ? undefined
-                            : Math.round(
-                                parseFloat(event.target.value) * 100
-                              ) / 100,
+                            : event.target
+                                .valueAsNumber,
                       })
                     }
                   />
@@ -1693,362 +1692,189 @@ export function RequirementsPanel({
             hidden={step !== 1}
             className="min-w-0 space-y-6"
           >
-            <div className="grid items-start gap-6 lg:grid-cols-2">
+            <div className="grid items-start gap-6 lg:grid-cols-1">
               <section
-                aria-label="Source code inputs"
+                aria-label="Source code and supporting evidence"
                 className="workflow-panel space-y-5"
               >
                 <h3 className="text-xl font-semibold">
-                  Source code
+                  Source code and supporting evidence
                 </h3>
 
-                <p className="text-sm text-muted-foreground">
-                  Upload code or choose an
-                  authorized repository to
-                  identify implemented
-                  behavior and generate
-                  code-backed requirements.
-                </p>
-
-                <div className="space-y-4">
-                  <Label htmlFor="code-source">
-                    Source
-                  </Label>
-
-                  <Select
-                    id="code-source"
-                    value={codeSource}
-                    onChange={(event) =>
-                      setCodeSource(
-                        event.target
-                          .value as AnalysisOptions['code_source'],
-                      )
-                    }
-                  >
-                    <option value="uploads">
-                      Upload files, folder, or
-                      ZIP
-                    </option>
-
-                    <option value="repository">
-                      Git repository
-                    </option>
-
-                    {config.data
-                      ?.server_directories_enabled && (
-                      <option value="local">
-                        Allowed server
-                        directory
-                      </option>
-                    )}
-                  </Select>
-
-                  {codeSource ===
-                    'uploads' && (
-                    <>
-                      <div
-                        className="grid grid-cols-3 gap-2"
-                        role="group"
-                        aria-label="Upload type"
-                      >
-                        {(
-                          [
-                            {
-                              value:
-                                'LOCAL_FILES',
-                              label: 'Files',
-                              icon: Files,
-                            },
-                            {
-                              value:
-                                'LOCAL_FOLDER',
-                              label: 'Folder',
-                              icon: FolderOpen,
-                            },
-                            {
-                              value:
-                                'ARCHIVE',
-                              label:
-                                'ZIP archive',
-                              icon: FileArchive,
-                            },
-                          ] as const
-                        ).map(
-                          ({
-                            value,
-                            label,
-                            icon: Icon,
-                          }) => (
-                            <Button
-                              key={value}
-                              type="button"
-                              variant="outline"
-                              aria-pressed={
-                                options.upload_kind ===
-                                value
-                              }
-                              className={`min-w-0 flex-col gap-2 border-2 px-2 py-3 sm:flex-row ${
-                                options.upload_kind ===
-                                value
-                                  ? 'border-primary bg-primary/5 text-primary hover:bg-primary/10'
-                                  : 'border-input text-foreground hover:bg-accent'
-                              }`}
-                              onClick={() => {
-                                if (
-                                  options.upload_kind !==
-                                  value
-                                ) {
-                                  setOptions({
-                                    ...options,
-                                    upload_kind:
-                                      value,
-                                  })
-
-                                  setUploads({
-                                    ...uploads,
-                                    code_files:
-                                      [],
-                                  })
-                                }
-                              }}
-                            >
-                              <Icon
-                                className="h-5 w-5"
-                                aria-hidden="true"
-                              />
-
-                              {label}
-                            </Button>
-                          ),
-                        )}
-                      </div>
-
-                      <FileUpload
-                        key={
-                          options.upload_kind
-                        }
-                        id="code-files"
-                        compact
-                        title={
-                          options.upload_kind ===
-                          'LOCAL_FOLDER'
-                            ? 'Code folder'
-                            : options.upload_kind ===
-                                'ARCHIVE'
-                              ? 'Code archive'
-                              : 'Code files'
-                        }
-                        action={
-                          options.upload_kind ===
-                          'LOCAL_FOLDER'
-                            ? 'Upload folder'
-                            : options.upload_kind ===
-                                'ARCHIVE'
-                              ? 'Upload ZIP'
-                              : 'Upload code'
-                        }
-                        icon={
-                          options.upload_kind ===
-                          'LOCAL_FOLDER'
-                            ? FolderOpen
-                            : options.upload_kind ===
-                                'ARCHIVE'
-                              ? FileArchive
-                              : Code2
-                        }
-                        guidance="Choose the code you want analyzed. Review the selected files before continuing."
-                        accept={
-                          options.upload_kind ===
-                          'ARCHIVE'
-                            ? '.zip'
-                            : undefined
-                        }
-                        folder={
-                          options.upload_kind ===
-                          'LOCAL_FOLDER'
-                        }
-                        files={
-                          uploads.code_files
-                        }
-                        onChange={(files) =>
-                          setUploads({
-                            ...uploads,
-                            code_files:
-                              files,
-                          })
-                        }
-                      />
-
-                      {options.upload_kind ===
-                        'ARCHIVE' &&
-                        config.data && (
-                          <div
-                            className="space-y-1 text-xs text-muted-foreground"
-                            aria-label="ZIP limits"
-                          >
-                            {config.data
-                              .max_archive_files !==
-                              undefined && (
-                              <p>
-                                Maximum{' '}
-                                {config.data.max_archive_files.toLocaleString()}{' '}
-                                processed files
-                                across source ZIP
-                                archives.
-                              </p>
-                            )}
-
-                            {config.data
-                              .max_archive_entries !==
-                              undefined && (
-                              <p>
-                                Maximum{' '}
-                                {config.data.max_archive_entries.toLocaleString()}{' '}
-                                entries per ZIP,
-                                including
-                                directories.
-                              </p>
-                            )}
-
-                            <p>
-                              Nested archives are
-                              not supported.
-                              Expanded ZIP
-                              contents count
-                              toward the total
-                              processing budget.
-                            </p>
-                          </div>
-                        )}
-                    </>
-                  )}
-
-                  {codeSource ===
-                    'repository' && (
-                    <div className="grid gap-4 md:grid-cols-2">
-                      <div className="space-y-2 md:col-span-2">
-                        <Label htmlFor="repo-url">
-                          Authorized HTTPS
-                          repository URL
-                        </Label>
-
-                        <Input
-                          id="repo-url"
-                          type="url"
-                          required
-                          placeholder="https://github.com/owner/repository.git"
-                          value={
-                            options.repo_url ??
-                            ''
-                          }
-                          onChange={(
-                            event,
-                          ) =>
-                            setOptions({
-                              ...options,
-                              repo_url:
-                                event.target
-                                  .value,
-                            })
-                          }
-                        />
-                      </div>
-
+                {/* SOURCE CODE SECTION */}
+                <div className="rounded-lg border border-secondary bg-white overflow-hidden">
+                  <div className="border-b border-secondary p-4">
+                    <div className="space-y-3">
                       <div className="space-y-2">
-                        <Label htmlFor="branch">
-                          Branch (optional)
-                        </Label>
-
-                        <Input
-                          id="branch"
-                          value={
-                            options.branch ??
-                            ''
-                          }
-                          onChange={(
-                            event,
-                          ) =>
-                            setOptions({
-                              ...options,
-                              branch:
-                                event.target
-                                  .value ||
-                                undefined,
-                            })
-                          }
-                        />
-                      </div>
-
-                      <div className="space-y-2">
-                        <Label htmlFor="selected-path">
-                          Selected
-                          subdirectory
-                          (optional)
-                        </Label>
-
-                        <Input
-                          id="selected-path"
-                          placeholder="e.g. src/application"
-                          value={
-                            options.selected_path ??
-                            ''
-                          }
-                          onChange={(
-                            event,
-                          ) =>
-                            setOptions({
-                              ...options,
-                              selected_path:
-                                event.target
-                                  .value ||
-                                undefined,
-                            })
-                          }
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  {codeSource ===
-                    'local' && (
-                    <div className="space-y-2">
-                      <Label htmlFor="local-path">
-                        Server path inside the
-                        configured allowed root
-                      </Label>
-
-                      <Input
-                        id="local-path"
-                        required
-                        value={
-                          options.local_path ??
-                          ''
-                        }
-                        onChange={(event) =>
-                          setOptions({
-                            ...options,
-                            local_path:
+                        <Label htmlFor="code-source-select" className="text-sm font-semibold text-foreground">Select source</Label>
+                        <Select
+                          id="code-source-select"
+                          value={codeSource}
+                          onChange={(event) =>
+                            setCodeSource(
                               event.target
-                                .value,
-                          })
-                        }
-                      />
-                    </div>
-                  )}
-                </div>
-              </section>
+                                .value as AnalysisOptions['code_source'],
+                            )
+                          }
+                          className="w-full h-9 text-sm border border-input rounded-md bg-background px-3 py-2 text-foreground hover:border-primary/50 focus:border-primary focus:ring-2 focus:ring-primary/20"
+                        >
+                          <option value="uploads">Upload code</option>
+                          <option value="repository">Git repository</option>
+                          {config.data?.server_directories_enabled && (
+                            <option value="local">Server directory</option>
+                          )}
+                        </Select>
+                      </div>
 
-              <SupportingEvidence
-                uploads={uploads}
-                onChange={setUploads}
-                onBusyChange={
-                  setFetchingEvidence
-                }
-                maxFileBytes={
-                  config.data
-                    ?.max_supporting_file_bytes
-                }
-              />
+                      {codeSource === 'uploads' && (
+                        <div className="space-y-3 border-t border-border pt-3">
+                          <div className="text-xs font-semibold text-foreground/80">Upload type</div>
+                          <div className="flex flex-col gap-2" role="group" aria-label="Upload type">
+                            {([
+                              { value: 'LOCAL_FILES', label: 'Files', icon: Files },
+                              { value: 'LOCAL_FOLDER', label: 'Folder', icon: FolderOpen },
+                              { value: 'ARCHIVE', label: 'ZIP', icon: FileArchive },
+                            ] as const).map(({ value, label, icon: Icon }) => (
+                              <Button
+                                key={value}
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                aria-pressed={options.upload_kind === value}
+                                className={`h-8 justify-start gap-2 px-3 text-sm transition-colors ${
+                                  options.upload_kind === value
+                                    ? 'border-primary bg-primary text-primary-foreground hover:bg-primary/90'
+                                    : 'border-input hover:bg-secondary/50'
+                                }`}
+                                onClick={() => {
+                                  if (options.upload_kind !== value) {
+                                    setOptions({ ...options, upload_kind: value })
+                                    setUploads({ ...uploads, code_files: [] })
+                                  }
+                                }}
+                              >
+                                <Icon className="h-4 w-4" aria-hidden="true" />
+                                {label}
+                              </Button>
+                            ))}
+                          </div>
+
+                          <div className="space-y-2">
+                            <div className="text-xs font-semibold text-foreground/80">Files</div>
+                            <FileUpload
+                              key={options.upload_kind}
+                              id="code-files"
+                              ribbonMode={false}
+                              title={
+                                options.upload_kind === 'LOCAL_FOLDER'
+                                  ? 'Code folder'
+                                  : options.upload_kind === 'ARCHIVE'
+                                    ? 'Code archive'
+                                    : 'Code files'
+                              }
+                              action="Upload"
+                              icon={
+                                options.upload_kind === 'LOCAL_FOLDER'
+                                  ? FolderOpen
+                                  : options.upload_kind === 'ARCHIVE'
+                                    ? FileArchive
+                                    : Code2
+                              }
+                              accept={options.upload_kind === 'ARCHIVE' ? '.zip' : undefined}
+                              folder={options.upload_kind === 'LOCAL_FOLDER'}
+                              files={uploads.code_files}
+                              onChange={(files) =>
+                                setUploads({ ...uploads, code_files: files })
+                              }
+                            />
+                          </div>
+
+                          {options.upload_kind === 'ARCHIVE' && config.data && (
+                            <div className="text-xs text-muted-foreground space-y-1">
+                              {config.data.max_archive_files !== undefined && (
+                                <p>Max {config.data.max_archive_files.toLocaleString()} files</p>
+                              )}
+                              {config.data.max_archive_entries !== undefined && (
+                                <p>Max {config.data.max_archive_entries.toLocaleString()} entries per ZIP</p>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {codeSource === 'repository' && (
+                        <div className="space-y-3 border-t border-border pt-3">
+                          <div className="space-y-2">
+                            <Label htmlFor="repo-url" className="text-xs font-semibold text-foreground/80">Repository URL</Label>
+                            <Input
+                              id="repo-url"
+                              type="url"
+                              required
+                              placeholder="https://github.com/owner/repository.git"
+                              value={options.repo_url ?? ''}
+                              className="h-9 text-sm border border-input rounded-md bg-background px-3 py-2 text-foreground placeholder:text-muted-foreground hover:border-primary/50 focus:border-primary focus:ring-2 focus:ring-primary/20"
+                              onChange={(event) =>
+                                setOptions({ ...options, repo_url: event.target.value })
+                              }
+                            />
+                          </div>
+                          <div className="space-y-2">
+                            <Label htmlFor="repo-branch" className="text-xs font-semibold text-foreground/80">Branch (optional)</Label>
+                            <Input
+                              id="repo-branch"
+                              value={options.branch ?? ''}
+                              className="h-9 text-sm border border-input rounded-md bg-background px-3 py-2 text-foreground placeholder:text-muted-foreground hover:border-primary/50 focus:border-primary focus:ring-2 focus:ring-primary/20"
+                              onChange={(event) =>
+                                setOptions({ ...options, branch: event.target.value || undefined })
+                              }
+                            />
+                          </div>
+                          <div className="space-y-2">
+                            <Label htmlFor="repo-path" className="text-xs font-semibold text-foreground/80">Path (optional)</Label>
+                            <Input
+                              id="repo-path"
+                              placeholder="e.g. src/app"
+                              value={options.selected_path ?? ''}
+                              className="h-9 text-sm border border-input rounded-md bg-background px-3 py-2 text-foreground placeholder:text-muted-foreground hover:border-primary/50 focus:border-primary focus:ring-2 focus:ring-primary/20"
+                              onChange={(event) =>
+                                setOptions({ ...options, selected_path: event.target.value || undefined })
+                              }
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {codeSource === 'local' && (
+                        <div className="space-y-2 border-t border-border pt-3">
+                          <Label htmlFor="server-path" className="text-xs font-semibold text-foreground/80">Server directory path</Label>
+                          <Input
+                            id="server-path"
+                            required
+                            value={options.local_path ?? ''}
+                            className="h-9 text-sm border border-input rounded-md bg-background px-3 py-2 text-foreground placeholder:text-muted-foreground hover:border-primary/50 focus:border-primary focus:ring-2 focus:ring-primary/20"
+                            onChange={(event) =>
+                              setOptions({ ...options, local_path: event.target.value || undefined })
+                            }
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* SUPPORTING EVIDENCE SECTION - Integrated */}
+                <SupportingEvidence
+                  uploads={uploads}
+                  onChange={setUploads}
+                  onBusyChange={
+                    setFetchingEvidence
+                  }
+                  maxFileBytes={
+                    config.data
+                      ?.max_supporting_file_bytes
+                  }
+                />
+              </section>
             </div>
 
             <section
