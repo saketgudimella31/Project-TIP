@@ -1,12 +1,15 @@
 import { useRef, type ReactNode } from 'react'
 import { FileCheck2, Upload, X, type LucideIcon } from 'lucide-react'
 import { Button } from './ui/button'
+import { formatBytes } from '../lib/utils'
 
 interface FileUploadProps {
   id: string
   title: string
   action: string
   formats?: string
+  guidance?: string
+  maxFileBytes?: number
   accept?: string
   folder?: boolean
   compact?: boolean
@@ -18,18 +21,18 @@ interface FileUploadProps {
 }
 
 export function FileUpload({
-  id, title, action, formats, accept, folder, compact = false, showUpload = true, children, files, icon: Icon, onChange,
+  id, title, action, formats, guidance, maxFileBytes, accept, folder, compact = false, showUpload = true, children, files, icon: Icon, onChange,
 }: FileUploadProps) {
   const input = useRef<HTMLInputElement>(null)
   return (
     <section className={`rounded-lg border border-dashed bg-background ${compact ? 'p-3' : 'p-4'}`}>
       <div className={compact ? 'flex flex-wrap items-center justify-between gap-3' : ''}>
         <div className={`flex items-center gap-3 ${compact ? '' : 'mb-4'}`}>
-          <span className="rounded-lg bg-secondary p-2 text-primary">
+          <span className="shrink-0 rounded-lg bg-secondary p-2 text-primary">
             <Icon className="h-5 w-5" aria-hidden="true" />
           </span>
-          <div>
-            <h3 className="font-semibold">{title}</h3>
+          <div className="min-w-0">
+            <h4 className="font-semibold">{title}</h4>
             {formats && <p className="mt-1 text-xs text-muted-foreground">{formats}</p>}
           </div>
         </div>
@@ -57,13 +60,15 @@ export function FileUpload({
           <Upload className="mr-2 h-4 w-4" aria-hidden="true" />{action}
         </Button>}
       </div>
+      {guidance && <p className="mt-3 text-sm text-muted-foreground">{guidance}</p>}
+      {maxFileBytes !== undefined && <p className="mt-2 text-xs text-muted-foreground">Maximum {formatBytes(maxFileBytes)} per file.</p>}
       {children && <div className="mt-4">{children}</div>}
       {files.length > 0 && (
         <div className="mt-3 space-y-2">
           <div className="flex items-center justify-between gap-2">
             <p role="status" className="flex items-center gap-2 text-sm text-green-800">
               <FileCheck2 className="h-4 w-4" aria-hidden="true" />
-              {files.length} {files.length === 1 ? 'file' : 'files'}
+              {files.length} {files.length === 1 ? 'file' : 'files'} / {formatBytes(files.reduce((total, file) => total + file.size, 0))}
             </p>
             <Button type="button" variant="ghost" size="sm"
               aria-label={`Clear ${title.toLowerCase()}`} onClick={() => onChange([])}>

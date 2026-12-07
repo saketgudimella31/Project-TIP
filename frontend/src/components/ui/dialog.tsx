@@ -1,48 +1,35 @@
 import * as React from 'react'
+import * as DialogPrimitive from '@radix-ui/react-dialog'
 import { X } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { Button } from './button'
 
-interface DialogProps {
-  open?: boolean
-  onOpenChange?: (open: boolean) => void
-  children: React.ReactNode
-}
+const Dialog = DialogPrimitive.Root
+const DialogClose = DialogPrimitive.Close
 
-interface DialogContentProps extends React.HTMLAttributes<HTMLDivElement> {
-  children: React.ReactNode
-}
-
-const Dialog = ({ open, onOpenChange, children }: DialogProps) => {
-  return (
-    <>
-      {open && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center">
-          {/* Backdrop */}
-          <div
-            className="fixed inset-0 bg-black/50"
-            onClick={() => onOpenChange?.(false)}
-          />
-          {/* Content */}
-          <div className="relative z-50">{children}</div>
-        </div>
-      )}
-    </>
-  )
-}
-
-const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps>(
+const DialogContent = React.forwardRef<
+  React.ComponentRef<typeof DialogPrimitive.Content>,
+  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content>
+>(
   ({ className, children, ...props }, ref) => {
     return (
-      <div
-        ref={ref}
-        className={cn(
-          'relative bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 w-full max-w-2xl max-h-[90vh] overflow-y-auto',
-          className
-        )}
-        {...props}
-      >
-        {children}
-      </div>
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/50" />
+        <DialogPrimitive.Content
+          ref={ref}
+          className={cn(
+            'fixed inset-x-4 top-1/2 z-50 mx-auto max-h-[90vh] max-w-xl -translate-y-1/2 overflow-y-auto rounded-lg border bg-background p-6 shadow-lg',
+            className,
+          )}
+          {...props}
+        >
+          {children}
+          <DialogPrimitive.Close className="absolute right-4 top-4 rounded p-1 text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+            aria-label="Close dialog">
+            <X className="h-5 w-5" aria-hidden="true" />
+          </DialogPrimitive.Close>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
     )
   }
 )
@@ -60,54 +47,62 @@ const DialogHeader = ({ className, children, ...props }: DialogHeaderProps) => {
   )
 }
 
-interface DialogTitleProps extends React.HTMLAttributes<HTMLHeadingElement> {
-  children: React.ReactNode
-}
-
-const DialogTitle = ({ className, children, ...props }: DialogTitleProps) => {
+const DialogTitle = ({ className, children, ...props }: React.ComponentPropsWithoutRef<typeof DialogPrimitive.Title>) => {
   return (
-    <h2
-      className={cn('text-xl font-semibold', className)}
+    <DialogPrimitive.Title
+      className={cn('pr-8 text-xl font-semibold', className)}
       {...props}
     >
       {children}
-    </h2>
+    </DialogPrimitive.Title>
   )
 }
 
-interface DialogDescriptionProps extends React.HTMLAttributes<HTMLParagraphElement> {
-  children: React.ReactNode
-}
-
-const DialogDescription = ({ className, children, ...props }: DialogDescriptionProps) => {
+const DialogDescription = ({ className, children, ...props }: React.ComponentPropsWithoutRef<typeof DialogPrimitive.Description>) => {
   return (
-    <p
+    <DialogPrimitive.Description
       className={cn('text-sm text-muted-foreground', className)}
       {...props}
     >
       {children}
-    </p>
+    </DialogPrimitive.Description>
   )
 }
 
-interface DialogCloseProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
-  onClose: () => void
-}
+const ConfirmationDialog = ({ open, onOpenChange, title, description, confirmLabel, onConfirm }: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  title: string
+  description: string
+  confirmLabel: string
+  onConfirm: React.MouseEventHandler<HTMLButtonElement>
+}) => {
+  const cancelButton = React.useRef<HTMLButtonElement>(null)
+  const returnFocus = React.useRef<HTMLElement | null>(null)
 
-const DialogClose = ({ onClose, className, ...props }: DialogCloseProps) => {
-  return (
-    <button
-      onClick={onClose}
-      className={cn(
-        'absolute right-4 top-4 rounded-sm opacity-70 transition-opacity hover:opacity-100',
-        className
-      )}
-      {...props}
+  return <Dialog open={open} onOpenChange={onOpenChange}>
+    <DialogContent
+      onOpenAutoFocus={(event) => {
+        event.preventDefault()
+        returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+        cancelButton.current?.focus()
+      }}
+      onCloseAutoFocus={(event) => {
+        event.preventDefault()
+        returnFocus.current?.focus()
+      }}
+      onPointerDownOutside={(event) => event.preventDefault()}
     >
-      <X className="h-4 w-4" />
-      <span className="sr-only">Close</span>
-    </button>
-  )
+      <DialogHeader>
+        <DialogTitle>{title}</DialogTitle>
+        <DialogDescription className="mt-3">{description}</DialogDescription>
+      </DialogHeader>
+      <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
+        <Button ref={cancelButton} type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
+        <Button type="button" onClick={(event) => { onOpenChange(false); onConfirm(event) }}>{confirmLabel}</Button>
+      </div>
+    </DialogContent>
+  </Dialog>
 }
 
-export { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogClose }
+export { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogClose, ConfirmationDialog }

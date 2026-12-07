@@ -20,7 +20,7 @@ from starlette.datastructures import UploadFile
 
 from .config import Settings
 from .connections import ConnectionSessions, connection_router
-from .qtest import QTestError, upload_requirements, workbook_requirements
+from .qtest import QTestError, ensure_application_upload_module, qtest_requirement_url, upload_requirements, validate_qtest_upload, workbook_requirements
 from .qtest_browser import QTestBrowser
 from .qtest_logging import QTestAudit
 from .documents import mermaid_renderer_configured, mermaid_renderer_issue
@@ -325,6 +325,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     total += file_size
                     if total > config.max_upload_bytes:
                         raise HTTPException(413, "Combined upload exceeds the configured size limit")
+                    if name != "code_files" and file_size > config.max_supporting_file_bytes:
+                        raise HTTPException(
+                            413, f"{filename} exceeds the per-supporting-file limit of "
+                            f"{config.max_supporting_file_bytes:,} bytes",
+                        )
                     value.file.rollover()
                     value.file.seek(0)
                     stream = os.fdopen(os.dup(value.file.fileno()), "rb")
@@ -367,11 +372,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/v1/tasks")
     def tasks(
         status: str | None = None, limit: int = Query(default=100, ge=1, le=1000),
-        include_result: bool = True,
+        include_result: bool = True, search: str = Query(default="", max_length=200),
+        offset: int = Query(default=0, ge=0),
     ):
         if status and status not in {"pending", "running", "success", "failed", "cancelled"}:
             raise HTTPException(422, "Unknown task status")
-        return store.list_tasks(status, limit, include_result=include_result)
+        return store.list_tasks(status, limit, include_result=include_result, search=search, offset=offset)
 
     @app.delete("/api/v1/tasks/analysis-history")
     def clear_analysis_history():
@@ -419,26 +425,53 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         task = require_task(task_id)
         if not body.confirmed:
             raise HTTPException(400, "Confirm creation of requirements in qTest before uploading")
+        if body.module_id is not None:
+            raise HTTPException(400, "Upload folders are managed per report. Omit Module ID to use the report's application folder.")
         payload = store.canonical_json(task_id)
         if task["status"] != "success" or payload is None:
             raise HTTPException(409, "Canonical requirements are not ready")
         try:
-            token, module_id = sessions.qtest_destination(body.project_id)
-            if body.module_id is not None and body.module_id != module_id:
-                raise ValueError("Set the optional module on the dashboard qTest verification form")
+            canonical = json.loads(payload)
+            if not canonical.get("requirements"):
+                raise ValueError("This report has no requirements to upload. No qTest module was created.")
             workbook = store.qtest_xlsx(task_id)
             if workbook is None:
                 raise HTTPException(409, "The generated qTest XLSX workbook is not ready")
-            return upload_requirements(
-                store, config.qtest_base_url, task_id, body.project_id, token,
-                workbook_requirements(workbook, json.loads(payload)["requirements"]), module_id,
-                audit=qtest_audit,
+            records = workbook_requirements(workbook, canonical["requirements"])
+            upload_options = {
                 **({"field_mapping": body.field_mapping} if body.field_mapping is not None else {}),
                 **({"preserve_unmapped": True} if body.preserve_unmapped else {}),
                 **({"allow_project_defaults": True} if body.allow_project_defaults else {}),
                 **({"allow_observed_fields": True} if body.allow_observed_fields else {}),
                 **({"omit_unmapped": True} if body.omit_unmapped else {}),
+            }
+            validate_qtest_upload(config.qtest_base_url, body.project_id, records, **upload_options)
+            project = canonical.get("project")
+            application_name = project.get("projectName") if isinstance(project, dict) else None
+            with sessions.lock:
+                token, _ = sessions.qtest_destination(body.project_id)
+                current = sessions.qtest
+                revision = sessions.revisions["qtest"]
+                def authorize_module():
+                    if sessions.qtest is not current or sessions.revisions["qtest"] != revision:
+                        raise QTestError("qTest connection changed. No module was created.")
+                module = ensure_application_upload_module(
+                    store, config.qtest_base_url, task_id, body.project_id, token, application_name,
+                    audit=qtest_audit, authorize=authorize_module,
+                )
+                module_id = module["module_id"]
+            result = upload_requirements(
+                store, config.qtest_base_url, task_id, body.project_id, token,
+                records, module_id, audit=qtest_audit, **upload_options,
             )
+            return {
+                **result, "destination": module,
+                "project_url": qtest_requirement_url(config.qtest_base_url, body.project_id),
+                **{key: [
+                    {**record, "qtest_url": qtest_requirement_url(config.qtest_base_url, body.project_id, record["qtest_id"])}
+                    for record in result[key]
+                ] for key in ("created", "already_uploaded")},
+            }
         except QTestError as error:
             raise HTTPException(502, str(error)) from None
         except ValueError as error:

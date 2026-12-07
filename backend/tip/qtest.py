@@ -6,7 +6,8 @@ import io
 import json
 import re
 import sqlite3
-from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
+from collections.abc import Callable
+from urllib.parse import parse_qs, quote, urljoin, urlsplit, urlunsplit
 from zipfile import BadZipFile
 
 import httpx
@@ -25,6 +26,10 @@ _TIP_METADATA_COLUMNS = frozenset({
 
 
 class QTestError(ValueError):
+    pass
+
+
+class _ModuleCreationRejected(QTestError):
     pass
 
 
@@ -141,6 +146,313 @@ def prepare_native_workbook(content: bytes, requirements: list[dict], targets: l
 def _server_key(url: str) -> str:
     parts = urlsplit(url)
     return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), "", ""))
+
+
+def qtest_requirement_url(base_url: str, project_id: int, requirement_id: str | None = None) -> str:
+    url = f"{_server_key(base_url)}/p/{project_id}/portal/project#tab=requirements"
+    return url if requirement_id is None else f"{url}&object=5&id={quote(str(requirement_id), safe='')}"
+
+
+def _module_parent_id(module: dict) -> int | None:
+    parent = module.get("parent_id", module.get("parentId"))
+    if parent is None:
+        return None
+    if type(parent) is not int or not 0 <= parent <= 9007199254740991:
+        raise QTestError("qTest returned an invalid module parent ID.")
+    return parent or None
+
+
+def list_qtest_modules(base_url: str, project_id: int, token: str, *, audit=None) -> dict:
+    if not base_url:
+        raise QTestError("Configure TIP_QTEST_BASE_URL on the backend first.")
+    with httpx.Client(timeout=30, follow_redirects=False,
+                      headers={"Authorization": f"Bearer {token}", "Accept": "application/json"}) as client:
+        try:
+            response = qtest_request(
+                client, "GET", f"{_server_key(base_url)}/api/v3/projects/{project_id}/modules",
+                params={"expand": "descendants"}, audit=audit,
+                operation="module_list", project_id=project_id,
+            )
+        except httpx.RequestError:
+            raise QTestError("Could not retrieve qTest modules. Check connectivity and project access.") from None
+    if response.status_code != 200:
+        raise QTestError(f"qTest module lookup returned HTTP {response.status_code}. Check project access.")
+    try:
+        records = response.json()
+    except ValueError:
+        raise QTestError("qTest returned invalid module data.") from None
+    if not isinstance(records, list):
+        raise QTestError("qTest returned an invalid module list.")
+    # qTest installations can return nested descendants, a flat list, or
+    # top-level records whose parent_id points to a project-level container.
+    # Preserve explicit parent IDs instead of assuming every top-level record
+    # has no parent. Reject conflicting references, cycles and duplicates.
+    nodes = {}
+    nested_parents = {}
+    pending = [(record, None) for record in reversed(records)]
+    while pending:
+        record, enclosing_id = pending.pop()
+        if (not isinstance(record, dict) or type(record.get("id")) is not int
+                or not 0 < record["id"] <= 9007199254740991
+                or not isinstance(record.get("name"), str)
+                or not record["name"].strip()):
+            raise QTestError("qTest returned invalid module records.")
+        identifier = record["id"]
+        if identifier in nodes:
+            raise QTestError("qTest returned duplicate module IDs.")
+        declared = _module_parent_id(record)
+        if enclosing_id is not None and declared not in (None, enclosing_id):
+            raise QTestError("qTest returned conflicting module parent references.")
+        parent = enclosing_id if enclosing_id is not None else declared
+        if parent == identifier:
+            raise QTestError("qTest returned a self-referencing module.")
+        children = record.get("children") or []
+        if not isinstance(children, list):
+            raise QTestError("qTest returned invalid child modules.")
+        nodes[identifier] = {"id": identifier, "name": record["name"].strip(),
+                             "parent_id": parent}
+        nested_parents[identifier] = enclosing_id
+        pending.extend((child, identifier) for child in reversed(children))
+
+    # A missing parent may be an external project root, not a corrupt module.
+    # Do not treat it as a verified module parent for new module creation.
+    paths = {}
+    visiting = set()
+    def path_for(identifier):
+        if identifier in paths:
+            return paths[identifier]
+        if identifier in visiting:
+            raise QTestError("qTest returned a cyclic module hierarchy.")
+        visiting.add(identifier)
+        node = nodes[identifier]
+        parent = node["parent_id"]
+        prefix = path_for(parent) + " / " if parent in nodes else ""
+        result = prefix + node["name"]
+        visiting.remove(identifier)
+        paths[identifier] = result
+        return result
+
+    modules = [{**node, "path": path_for(identifier),
+                "parent_verified": node["parent_id"] is None or node["parent_id"] in nodes}
+               for identifier, node in nodes.items()]
+    return {"project_id": project_id,
+            "modules": sorted(modules, key=lambda module: (module["path"].casefold(), module["id"]))}
+
+
+TIP_MANAGED_MODULE_NAME = "TIP Generated Requirements"
+
+
+def ensure_tip_managed_module(base_url: str, project_id: int, token: str, *, audit=None, authorize=None) -> dict:
+    """Reuse a TIP folder, or create it under a verified existing root module.
+
+    The parent is a real module ID returned by qTest, never a fabricated root ID.
+    Call under the connection-session lock to avoid duplicate concurrent creations.
+    """
+    catalog = list_qtest_modules(base_url, project_id, token, audit=audit)
+    modules = catalog["modules"]
+    matches = [m for m in modules if m["name"].casefold() == TIP_MANAGED_MODULE_NAME.casefold()]
+    if len(matches) > 1:
+        raise QTestError("Multiple TIP-managed modules exist. Ask the qTest administrator to resolve the ambiguity before uploading.")
+    if matches:
+        return {"project_id": project_id, "module_id": matches[0]["id"], "module_name": matches[0]["name"]}
+    # Prefer the verified Requirements root when one exists. Some qTest
+    # installations expose only project-container parents, so none of the
+    # listed modules has a null parent. In that case create at project root
+    # by omitting parentId, rather than inventing a parent module ID.
+    roots = sorted((m for m in modules if m["parent_id"] is None),
+                   key=lambda m: (m["path"].casefold(), m["id"]))
+    requirements_roots = [m for m in roots if m["name"].casefold() == "requirements"]
+    parent_id = requirements_roots[0]["id"] if len(requirements_roots) == 1 else None
+    if authorize is not None:
+        authorize()
+    return create_qtest_module(
+        base_url, project_id, token, TIP_MANAGED_MODULE_NAME,
+        parent_id, audit=audit, authorize=authorize,
+    )
+
+
+def ensure_application_upload_module(store: Store, base_url: str, task_id: str, project_id: int,
+                                     token: str, application_name: str | None, *, audit=None, authorize=None) -> dict:
+    if not base_url:
+        raise QTestError("Configure TIP_QTEST_BASE_URL before uploading.")
+    if not isinstance(application_name, str) or not 1 <= len(application_name.strip()) <= 500:
+        raise QTestError("The saved report needs a valid Target application name before a qTest folder can be created.")
+    name = application_name.strip()
+    server = _server_key(base_url)
+    identity = (task_id, server, project_id)
+    if authorize is not None:
+        authorize()
+    with store.connect() as db:
+        reserved = db.execute(
+            "INSERT INTO qtest_upload_destinations "
+            "(task_id, server, project_id, application_name, state) VALUES (?, ?, ?, ?, 'pending') "
+            "ON CONFLICT(task_id, server, project_id) DO NOTHING",
+            (*identity, name),
+        ).rowcount == 1
+        saved = db.execute(
+            "SELECT * FROM qtest_upload_destinations WHERE task_id=? AND server=? AND project_id=?", identity,
+        ).fetchone()
+        history = db.execute(
+            "SELECT state, remote_id FROM qtest_uploads WHERE task_id=? AND server=? AND project_id=?", identity,
+        ).fetchall() if reserved else []
+    if saved is None:
+        raise QTestError("Could not reserve this report's qTest destination. No folder was created.")
+
+    def release_reservation():
+        with store.connect() as db:
+            db.execute(
+                "DELETE FROM qtest_upload_destinations WHERE task_id=? AND server=? AND project_id=? "
+                "AND state='pending' AND module_id IS NULL", identity,
+            )
+
+    def save_destination(module: dict, state: str):
+        try:
+            with store.connect() as db:
+                changed = db.execute(
+                    "UPDATE qtest_upload_destinations SET module_id=?, module_name=?, created_parent_id=?, state=? "
+                    "WHERE task_id=? AND server=? AND project_id=? AND application_name=? "
+                    "AND (module_id IS NULL OR module_id IS ?)",
+                    (module["module_id"], module["module_name"], module.get("parent_id"), state,
+                     *identity, name, module["module_id"]),
+                ).rowcount
+        except sqlite3.Error as error:
+            raise QTestError("Could not save the qTest folder. Check qTest before retrying; no requirements were uploaded.") from error
+        if changed != 1:
+            raise QTestError("The saved qTest destination changed. Check qTest before retrying; no requirements were uploaded.")
+
+    def mark_ready(module: dict):
+        try:
+            with store.connect() as db:
+                changed = db.execute(
+                    "UPDATE qtest_upload_destinations SET state='ready' "
+                    "WHERE task_id=? AND server=? AND project_id=? AND module_id IS ? AND module_name=?",
+                    (*identity, module["module_id"], module["module_name"]),
+                ).rowcount
+        except sqlite3.Error as error:
+            raise QTestError("Could not save the verified qTest destination. Check qTest before retrying.") from error
+        if changed != 1:
+            raise QTestError("The saved qTest destination changed. No requirements were uploaded.")
+
+    if not reserved:
+        if saved["application_name"] != name:
+            raise QTestError("This report's Target application differs from its saved qTest destination. No new folder was created.")
+        if saved["module_id"] is None and saved["state"] != "ready":
+            raise QTestError(
+                "This report's qTest folder creation is in progress or its outcome is uncertain. "
+                "Check qTest before retrying; TIP will not create another folder for this report."
+            )
+        module = {"project_id": project_id, "module_id": saved["module_id"], "module_name": saved["module_name"]}
+        if saved["module_id"] is not None:
+            with httpx.Client(timeout=30, follow_redirects=False,
+                              headers={"Authorization": f"Bearer {token}", "Accept": "application/json"}) as client:
+                confirmed = _validate_import_module(
+                    client, f"{server}/api/v3/projects/{project_id}", project_id, saved["module_id"], task_id, audit,
+                )
+            parent = _module_parent_id(confirmed)
+            if (confirmed.get("name") != saved["module_name"]
+                    or (saved["created_parent_id"] is not None and parent is not None
+                        and parent != saved["created_parent_id"])):
+                raise QTestError("The saved qTest folder could not be confirmed. Check qTest before retrying; no new folder was created.")
+        mark_ready(module)
+        return module
+
+    if history:
+        # Older uploads have requirement IDs but no saved folder. Recover their
+        # original destination rather than creating an empty or split duplicate.
+        try:
+            confirmed_ids = {row["remote_id"] for row in history if row["state"] == "created" and row["remote_id"]}
+            if not confirmed_ids:
+                raise QTestError("An earlier qTest upload has an uncertain outcome. Check qTest before retrying; no new folder was created.")
+            original = None
+            for remote_id in sorted(confirmed_ids):
+                destination = resolve_qtest_module(base_url, project_id, token, remote_id, "requirement", audit=audit)
+                if not destination["module_name"]:
+                    raise QTestError("The earlier qTest folder name could not be verified. No new folder was created.")
+                if original is not None and original["module_id"] != destination["module_id"]:
+                    raise QTestError("Earlier uploads for this report are in different qTest folders. Check qTest before retrying; no new folder was created.")
+                original = {key: destination[key] for key in ("project_id", "module_id", "module_name")}
+            if original is None:
+                raise QTestError("The earlier qTest upload destination could not be confirmed. No new folder was created.")
+            save_destination(original, "ready")
+            return original
+        except QTestError:
+            release_reservation()
+            raise
+
+    def authorize_creation():
+        if authorize is not None:
+            try:
+                authorize()
+            except ValueError:
+                release_reservation()
+                raise
+
+    try:
+        module = create_qtest_module(
+            base_url, project_id, token, name, None, audit=audit, authorize=authorize_creation,
+            on_created=lambda created: save_destination(created, "pending"), task_id=task_id,
+        )
+    except _ModuleCreationRejected:
+        release_reservation()
+        raise
+    mark_ready(module)
+    return module
+
+
+def create_qtest_module(base_url: str, project_id: int, token: str, name: str,
+                        parent_id: int | None = None, *, audit=None, authorize=None,
+                        on_created: Callable[[dict], None] | None = None, task_id: str | None = None) -> dict:
+    if not base_url or not name.strip() or len(name.strip()) > 500:
+        raise QTestError("Configure qTest and supply a module name of 1 to 500 characters.")
+    endpoint = f"{_server_key(base_url)}/api/v3/projects/{project_id}"
+    with httpx.Client(timeout=30, follow_redirects=False,
+                      headers={"Authorization": f"Bearer {token}", "Accept": "application/json"}) as client:
+        if parent_id is not None:
+            _validate_import_module(client, endpoint, project_id, parent_id, None, audit)
+        if authorize is not None:
+            authorize()
+        try:
+            response = qtest_request(
+                client, "POST", f"{endpoint}/modules",
+                params={"parentId": parent_id} if parent_id is not None else {},
+                json={"name": name.strip()}, audit=audit,
+                operation="module_create", project_id=project_id, task_id=task_id,
+            )
+        except httpx.RequestError:
+            raise QTestError("qTest module creation could not be confirmed. Check qTest before retrying; a module may have been created.") from None
+    if response.status_code != 201:
+        error_type = _ModuleCreationRejected if 400 <= response.status_code < 500 and response.status_code not in {408, 429} else QTestError
+        raise error_type(
+            f"qTest module creation returned HTTP {response.status_code}. "
+            "Check module-creation permissions and qTest before retrying. The destination was not changed."
+        )
+    try:
+        module = response.json()
+    except ValueError:
+        raise QTestError("qTest returned an invalid creation response. Check qTest before retrying; a module may have been created.") from None
+    if (not isinstance(module, dict) or type(module.get("id")) is not int
+            or not 0 < module["id"] <= 9007199254740991 or module.get("name") != name.strip()):
+        raise QTestError("qTest did not confirm the new module. Check qTest before retrying; the destination was not changed.")
+    created_parent = _module_parent_id(module)
+    # With parentId omitted, qTest may assign its project-container ID rather
+    # than null or zero. Only an explicitly requested parent must match.
+    if parent_id is not None and created_parent not in (None, parent_id):
+        raise QTestError("qTest did not confirm the new module's parent. Check qTest before retrying; the destination was not changed.")
+    if on_created is not None:
+        on_created({"project_id": project_id, "module_id": module["id"],
+                    "module_name": module["name"], "parent_id": created_parent})
+    # A successful POST is not sufficient: verify the destination exists
+    # before any requirements are uploaded. If verification is inconclusive,
+    # stop and ask the user to inspect qTest rather than creating again.
+    with httpx.Client(timeout=30, follow_redirects=False,
+                      headers={"Authorization": f"Bearer {token}", "Accept": "application/json"}) as client:
+        confirmed = _validate_import_module(client, endpoint, project_id, module["id"], task_id, audit)
+    confirmed_parent = _module_parent_id(confirmed)
+    if (confirmed.get("name") != name.strip()
+            or (parent_id is not None and confirmed_parent not in (None, parent_id))
+            or (created_parent is not None and confirmed_parent is not None and created_parent != confirmed_parent)):
+        raise QTestError("qTest created a module but its destination could not be verified. Check qTest before retrying; do not create another module.")
+    return {"project_id": project_id, "module_id": module["id"], "module_name": module["name"]}
 
 
 def check_import_access(base_url: str, project_id: int, token: str, *, audit=None) -> dict:
@@ -456,7 +768,7 @@ def _validate_import_module(client, endpoint, project_id, module_id, task_id, au
     if response.status_code != 200:
         raise QTestError(
             f"Cannot verify qTest module {module_id} in project {project_id} (HTTP {response.status_code}). "
-            "Check the saved Module ID on the dashboard: use the destination folder's numeric API ID, "
+            "Check the destination folder in qTest: use its numeric API ID, "
             "not a requirement ID or its MD display number. The module must also be accessible to your token. "
             "No requirements were uploaded."
         )
@@ -697,13 +1009,12 @@ def _project_default_properties(requirement, description_id, *, use_defaults=Tru
     return [{"field_id": description_id, "field_value": html.escape(description).replace("\n", "<br/>")}]
 
 
-def upload_requirements(
-    store: Store, base_url: str, task_id: str, project_id: int,
-    token: str, requirements: list[dict], module_id: int | None,
+def validate_qtest_upload(
+    base_url: str, project_id: int, requirements: list[dict],
     *, field_mapping: dict | None = None, preserve_unmapped: bool = False,
     allow_project_defaults: bool = False, allow_observed_fields: bool = False,
-    omit_unmapped: bool = False, audit=None,
-) -> dict:
+    omit_unmapped: bool = False,
+) -> list[dict] | None:
     if type(preserve_unmapped) is not bool:
         raise QTestError("Preserving TIP metadata must be explicitly enabled.")
     if type(omit_unmapped) is not bool or (omit_unmapped and preserve_unmapped):
@@ -717,8 +1028,6 @@ def upload_requirements(
         raise QTestError("Observed-field import requires explicit metadata preservation or omission and cannot use the Name/Description-only fallback.")
     if not base_url:
         raise QTestError("Configure TIP_QTEST_BASE_URL on the backend before uploading.")
-    server = _server_key(base_url)
-    endpoint = f"{server}/api/v3/projects/{project_id}"
     if not requirements:
         raise QTestError("This analysis has no requirements to upload.")
     if len({item["requirementId"] for item in requirements}) != len(requirements):
@@ -726,7 +1035,23 @@ def upload_requirements(
     if any(not isinstance(item.get("name"), str) or not 1 <= len(item["name"]) <= 500
            for item in requirements):
         raise QTestError("Every requirement must have a name of 1–500 characters.")
-    mapped_fields = supplied_fields(field_mapping, base_url, project_id) if field_mapping is not None else None
+    return supplied_fields(field_mapping, base_url, project_id) if field_mapping is not None else None
+
+
+def upload_requirements(
+    store: Store, base_url: str, task_id: str, project_id: int,
+    token: str, requirements: list[dict], module_id: int | None,
+    *, field_mapping: dict | None = None, preserve_unmapped: bool = False,
+    allow_project_defaults: bool = False, allow_observed_fields: bool = False,
+    omit_unmapped: bool = False, audit=None,
+) -> dict:
+    mapped_fields = validate_qtest_upload(
+        base_url, project_id, requirements, field_mapping=field_mapping, preserve_unmapped=preserve_unmapped,
+        allow_project_defaults=allow_project_defaults, allow_observed_fields=allow_observed_fields,
+        omit_unmapped=omit_unmapped,
+    )
+    server = _server_key(base_url)
+    endpoint = f"{server}/api/v3/projects/{project_id}"
     with httpx.Client(
         timeout=30, follow_redirects=False,
         headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
@@ -742,6 +1067,9 @@ def upload_requirements(
                                                 task_id=task_id)
             except httpx.RequestError as error:
                 raise QTestError("Could not reach qTest field settings; no requirements were uploaded.") from error
+            # Auto-enable observed-field fallback when omit_unmapped is true and field-settings access is denied
+            if fields_response.status_code == 403 and omit_unmapped and not allow_observed_fields:
+                allow_observed_fields = True
             if fields_response.status_code == 403 and allow_observed_fields:
                 if module_id is not None:
                     _validate_import_module(client, endpoint, project_id, module_id, task_id, audit)

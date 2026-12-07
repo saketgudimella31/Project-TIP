@@ -114,6 +114,8 @@ class QTestAudit:
                         if type(values.get(name)) is bool:
                             flags[f"{group}.{name}"] = values[name]
             details["permission_flags"] = flags
+        if operation == "module_create":
+            details["module_management"] = "tip_managed_or_manual"
         if response.status_code >= 400:
             category = "unknown"
             if isinstance(body, dict):

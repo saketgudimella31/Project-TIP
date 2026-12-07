@@ -12,7 +12,10 @@ from .config import Settings
 from .extraction import Extractor, JiraStoryError, jira_stories
 from .gateway import Gateway, GatewayError
 from .models import GenerationOptions, StoryEvidence
-from .qtest import QTestError, check_import_access, list_qtest_applications, resolve_qtest_module
+from .qtest import (
+    QTestError, check_import_access, create_qtest_module, list_qtest_applications,
+    list_qtest_modules, resolve_qtest_module,
+)
 from .qtest_logging import qtest_request
 
 
@@ -82,6 +85,20 @@ class QTestModuleLookup(BaseModel):
     reference_type: Literal["requirement", "module", "url"] = "url"
 
 
+class QTestDestination(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: int = Field(strict=True, gt=0, le=9007199254740991)
+    module_id: int | None = Field(default=None, strict=True, gt=0, le=9007199254740991)
+
+
+class QTestModuleCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    project_id: int = Field(strict=True, gt=0, le=9007199254740991)
+    name: str = Field(min_length=1, max_length=500)
+    parent_id: int | None = Field(default=None, strict=True, gt=0, le=9007199254740991)
+    confirmed: bool = Field(default=False, strict=True)
+
+
 class JiraConnection(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     email: str = Field(default="", max_length=320)
@@ -112,6 +129,7 @@ class ConnectionSessions:
         self.qtest: QTestConnection | None = None
         self.jira: JiraConnection | None = None
         self.revisions = {"gateway": 0, "qtest": 0, "jira": 0}
+        self.qtest_module_creation_in_progress = False
 
     def begin(self, service: str) -> int:
         with self.lock:
@@ -253,6 +271,80 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
                 raise HTTPException(409, "Jira connection changed; fetch the stories again.")
             return evidence_response(files, response)
 
+    @router.get("/qtest/modules")
+    def qtest_modules(response: Response, project_id: int = Query(gt=0, le=9007199254740991)):
+        response.headers["Cache-Control"] = "no-store"
+        with sessions.lock:
+            candidate = sessions.qtest
+            if candidate is None or candidate.project_id != project_id:
+                raise HTTPException(400, "Connect qTest for this project before selecting a module.")
+            revision = sessions.revisions["qtest"]
+        try:
+            result = list_qtest_modules(
+                sessions.settings.qtest_base_url, project_id, candidate.token.get_secret_value(), audit=sessions.audit,
+            )
+        except QTestError as error:
+            raise HTTPException(502, str(error)) from None
+        with sessions.lock:
+            if sessions.qtest is not candidate or sessions.revisions["qtest"] != revision:
+                raise HTTPException(409, "qTest connection changed. Refresh the module list.")
+            return result
+
+    @router.post("/qtest/destination")
+    def select_qtest_destination(body: QTestDestination, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        with sessions.lock:
+            candidate = sessions.qtest
+            if candidate is None or candidate.project_id != body.project_id:
+                raise HTTPException(400, "Connect qTest for this project before selecting a module.")
+            revision = sessions.begin("qtest")
+        try:
+            result = resolve_qtest_module(
+                sessions.settings.qtest_base_url, body.project_id, candidate.token.get_secret_value(),
+                str(body.module_id), "module", audit=sessions.audit,
+            ) if body.module_id is not None else {
+                "project_id": body.project_id, "module_id": None, "module_name": "Requirements / Project root",
+            }
+        except QTestError as error:
+            raise HTTPException(400, str(error)) from None
+        with sessions.lock:
+            sessions.verified("qtest", candidate.model_copy(update={"module_id": body.module_id}), revision)
+            return {**result, "connection": sessions.status()}
+
+    @router.post("/qtest/modules", status_code=201)
+    def add_qtest_module(body: QTestModuleCreate, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        if not body.confirmed:
+            raise HTTPException(400, "Confirm creation of a module in qTest before continuing.")
+        with sessions.lock:
+            candidate = sessions.qtest
+            if candidate is None or candidate.project_id != body.project_id:
+                raise HTTPException(400, "Connect qTest for this project before creating a module.")
+            if sessions.qtest_module_creation_in_progress:
+                raise HTTPException(409, "A qTest module is already being created. Wait for its outcome.")
+            sessions.qtest_module_creation_in_progress = True
+            revision = sessions.begin("qtest")
+        try:
+            def authorize():
+                with sessions.lock:
+                    if sessions.qtest is not candidate or sessions.revisions["qtest"] != revision:
+                        raise HTTPException(409, "qTest connection changed. No module was created.")
+
+            result = create_qtest_module(
+                sessions.settings.qtest_base_url, body.project_id, candidate.token.get_secret_value(),
+                body.name, body.parent_id, audit=sessions.audit, authorize=authorize,
+            )
+            with sessions.lock:
+                if sessions.qtest is not candidate or sessions.revisions["qtest"] != revision:
+                    raise HTTPException(409, "qTest connection changed. A module may have been created; check qTest before retrying. The destination was not changed.")
+                sessions.verified("qtest", candidate.model_copy(update={"module_id": result["module_id"]}), revision)
+                return {**result, "connection": sessions.status()}
+        except QTestError as error:
+            raise HTTPException(502, str(error)) from None
+        finally:
+            with sessions.lock:
+                sessions.qtest_module_creation_in_progress = False
+
     @router.post("/qtest/resolve-module")
     def resolve_module(body: QTestModuleLookup, response: Response):
         response.headers["Cache-Control"] = "no-store"
@@ -369,7 +461,8 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
             raise HTTPException(502, "qTest returned an invalid project response") from None
         if not isinstance(project, dict) or type(project.get("id")) is not int or project["id"] != body.project_id:
             raise HTTPException(502, "qTest did not confirm the selected project")
-        sessions.verified("qtest", body, revision)
+        # A previously selected module is not trusted for the managed upload flow.
+        sessions.verified("qtest", body.model_copy(update={"module_id": None}), revision)
         return sessions.status()
 
     @router.post("/jira")

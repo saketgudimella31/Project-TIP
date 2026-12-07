@@ -3,7 +3,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,6 +18,7 @@ class ModelProfile(BaseModel):
     supports_temperature: bool = True
     temperature_min: float = Field(default=0, ge=0, le=2, allow_inf_nan=False)
     temperature_max: float = Field(default=2, ge=0, le=2, allow_inf_nan=False)
+    temperature_default: float | None = Field(default=None, ge=0, le=2, allow_inf_nan=False)
     supports_top_p: bool = False
     top_p_min: float = Field(default=0, ge=0, le=1, allow_inf_nan=False)
     top_p_max: float = Field(default=1, ge=0, le=1, allow_inf_nan=False)
@@ -30,12 +31,20 @@ class ModelProfile(BaseModel):
             raise ValueError("Model input and output budgets exceed its context capacity")
         if self.temperature_min > self.temperature_max:
             raise ValueError("Model temperature minimum exceeds maximum")
+        if self.temperature_default is not None and (
+            not self.supports_temperature
+            or not self.temperature_min <= self.temperature_default <= self.temperature_max
+        ):
+            raise ValueError("Model temperature default must be supported and within its configured range")
         if self.top_p_min > self.top_p_max:
             raise ValueError("Model top-p minimum exceeds maximum")
         return self
 
 
 class Settings(BaseSettings):
+    # A tuple distinguishes an unset default from an explicitly configured None.
+    _configured_temperature: tuple[float | None] | None = PrivateAttr(default=None)
+
     model_config = SettingsConfigDict(
         env_prefix="TIP_",
         env_file=(Path(__file__).resolve().parents[1] / ".env", ".env"),
@@ -226,12 +235,16 @@ class Settings(BaseSettings):
         selected_verbosity = verbosity if verbosity is not None else self.gateway_verbosity
         if temperature is not None and not profile.supports_temperature and not allow_unverified_parameters:
             raise ValueError("The selected model does not support temperature")
-        selected_temperature = temperature if temperature is not None else (self.gateway_temperature if profile.supports_temperature else None)
+        configured_temperature = (self.gateway_temperature if self._configured_temperature is None
+                                  else self._configured_temperature[0])
+        default_temperature = (profile.temperature_default if profile.temperature_default is not None
+                               else configured_temperature)
+        selected_temperature = temperature if temperature is not None else (default_temperature if profile.supports_temperature else None)
         if selected_temperature is not None and not (
             profile.temperature_min <= selected_temperature <= profile.temperature_max
         ):
             raise ValueError("Temperature is outside the selected model's configured range")
-        return self.model_copy(update={
+        selected = self.model_copy(update={
             "gateway_model": profile.request_model or profile.id,
             "gateway_output_token_parameter": profile.output_token_parameter,
             "gateway_models": profiles,
@@ -248,6 +261,8 @@ class Settings(BaseSettings):
             ) else None,
             "gateway_temperature": selected_temperature,
         })
+        selected._configured_temperature = (configured_temperature,)
+        return selected
 
     def generation_parameters(self) -> dict[str, float | str]:
         # for_analysis resolves capabilities and explicit manual overrides before serialization.

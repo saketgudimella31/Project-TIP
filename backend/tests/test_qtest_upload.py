@@ -37,6 +37,290 @@ WORKBOOK_FIELDS = FIELDS + [
 ]
 
 
+@pytest.mark.parametrize("parent_key", ["parent_id", "parentId"])
+@pytest.mark.parametrize("parent_id, returned_parent", [(None, 0), (None, 987), (12, 12)])
+def test_created_module_confirms_project_container_or_selected_parent(monkeypatch, parent_key, parent_id, returned_parent):
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if request.url.path.endswith("/modules/12"):
+            return httpx.Response(200, json={"id": 12, "name": "Requirements"})
+        module = {"id": 69, "name": "TIP Generated Requirements", parent_key: returned_parent}
+        if request.method == "POST":
+            assert request.url.path == "/api/v3/projects/71/modules"
+            assert dict(request.url.params) == ({"parentId": "12"} if parent_id else {})
+            assert json.loads(request.content) == {"name": module["name"]}
+            return httpx.Response(201, json=module)
+        assert request.url.path == "/api/v3/projects/71/modules/69"
+        return httpx.Response(200, json=module)
+
+    original = httpx.Client
+    monkeypatch.setattr(qtest.httpx, "Client", lambda **kwargs: original(
+        transport=httpx.MockTransport(handle), **kwargs,
+    ))
+    result = qtest.create_qtest_module(
+        "https://qtest.example", 71, "test-token", " TIP Generated Requirements ", parent_id,
+    )
+    assert result == {"project_id": 71, "module_id": 69, "module_name": "TIP Generated Requirements"}
+    assert [request.method for request in requests] == (["GET"] if parent_id else []) + ["POST", "GET"]
+
+
+@pytest.mark.parametrize("parent_key", ["parent_id", "parentId"])
+@pytest.mark.parametrize("parent_id, created_parent, confirmed_parent, confirmed_name", [
+    (12, 13, 13, "TIP Generated Requirements"),
+    (12, 12, 13, "TIP Generated Requirements"),
+    (None, 987, 988, "TIP Generated Requirements"),
+    (None, 987, 987, "Another module"),
+])
+def test_created_module_rejects_unconfirmed_destination_without_retry(
+    monkeypatch, parent_key, parent_id, created_parent, confirmed_parent, confirmed_name,
+):
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if request.url.path.endswith("/modules/12"):
+            return httpx.Response(200, json={"id": 12, "name": "Requirements"})
+        if request.method == "POST":
+            return httpx.Response(201, json={
+                "id": 69, "name": "TIP Generated Requirements", parent_key: created_parent,
+            })
+        assert request.url.path.endswith("/modules/69")
+        return httpx.Response(200, json={"id": 69, "name": confirmed_name, parent_key: confirmed_parent})
+
+    original = httpx.Client
+    monkeypatch.setattr(qtest.httpx, "Client", lambda **kwargs: original(
+        transport=httpx.MockTransport(handle), **kwargs,
+    ))
+    with pytest.raises(qtest.QTestError, match="Check qTest before retrying"):
+        qtest.create_qtest_module("https://qtest.example", 71, "test-token", "TIP Generated Requirements", parent_id)
+    assert sum(request.method == "POST" for request in requests) == 1
+    assert all("/requirements" not in request.url.path for request in requests)
+
+
+def test_managed_module_reuses_confirmed_project_container_module(monkeypatch):
+    requests = []
+    module = {"id": 69, "name": "TIP Generated Requirements", "parent_id": 987}
+    created = False
+
+    def handle(request):
+        nonlocal created
+        requests.append(request)
+        if request.method == "POST":
+            assert request.url.path.endswith("/modules")
+            assert not request.url.params
+            created = True
+            return httpx.Response(201, json=module)
+        if request.url.path.endswith("/modules"):
+            return httpx.Response(200, json=[module] if created else [])
+        assert request.url.path.endswith("/modules/69")
+        return httpx.Response(200, json=module)
+
+    original = httpx.Client
+    monkeypatch.setattr(qtest.httpx, "Client", lambda **kwargs: original(
+        transport=httpx.MockTransport(handle), **kwargs,
+    ))
+    first = qtest.ensure_tip_managed_module("https://qtest.example", 71, "test-token")
+    second = qtest.ensure_tip_managed_module("https://qtest.example", 71, "test-token")
+    assert first == second == {"project_id": 71, "module_id": 69, "module_name": module["name"]}
+    assert sum(request.method == "POST" for request in requests) == 1
+
+
+def test_upload_endpoint_creates_application_folders_per_report_and_reuses_them_after_restart(tmp_path, monkeypatch):
+    config = Settings(_env_file=None, data_dir=tmp_path, qtest_base_url="https://qtest.example")
+    app = create_app(config)
+    tasks = [app.state.store.create({"kind": "analysis", "target_application": "APM0001144"}) for _ in range(2)]
+    records = [requirement("REQ-1")]
+    for task in tasks:
+        app.state.store.complete(
+            task["task_id"], {}, b"",
+            canonical_json=json.dumps({"project": {"projectName": "APM0001144"}, "requirements": records}).encode(),
+            qtest_xlsx=workbook(records),
+        )
+    modules = {
+        40: {"id": 40, "name": "TIP Generated Requirements", "parent_id": 987},
+        41: {"id": 41, "name": "APM0001144", "parent_id": 987},
+    }
+    created_modules = []
+    remote_records = {}
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        assert request.headers["Authorization"] == "Bearer synthetic-token"
+        if request.url.path == "/api/v3/projects/71":
+            return httpx.Response(200, json={"id": 71})
+        if request.url.path.endswith("/modules"):
+            assert request.method == "POST"
+            assert not request.url.params
+            assert json.loads(request.content) == {"name": "APM0001144"}
+            identifier = 690 + len(created_modules)
+            modules[identifier] = {"id": identifier, "name": "APM0001144", "parent_id": 987}
+            created_modules.append(identifier)
+            return httpx.Response(201, json=modules[identifier])
+        if "/modules/" in request.url.path:
+            return httpx.Response(200, json=modules[int(request.url.path.rsplit("/", 1)[-1])])
+        if request.url.path.endswith("/settings/requirements/fields"):
+            return httpx.Response(200, json=WORKBOOK_FIELDS)
+        if "/requirements/" in request.url.path:
+            return httpx.Response(200, json=remote_records[int(request.url.path.rsplit("/", 1)[-1])])
+        assert request.method == "POST" and request.url.path.endswith("/requirements")
+        parent = int(request.url.params["parentId"])
+        assert parent in created_modules
+        identifier = 101 + len(remote_records)
+        remote_records[identifier] = {**json.loads(request.content), "id": identifier, "parent_id": parent}
+        return httpx.Response(201, json=remote_records[identifier])
+
+    with TestClient(app) as client:
+        use_qtest_server(monkeypatch, handle)
+        assert client.post("/api/v1/connections/qtest", json={
+            "project_id": 71, "token": "synthetic-token",
+        }).status_code == 200
+        body = {"project_id": 71, "confirmed": True}
+        for index, task in enumerate(tasks):
+            first = client.post(f"/api/v1/tasks/{task['task_id']}/qtest-upload", json=body)
+            assert first.status_code == 200, first.text
+            assert first.json()["success"] and len(first.json()["created"]) == 1
+            assert first.json()["destination"] == {
+                "project_id": 71, "module_id": 690 + index, "module_name": "APM0001144",
+            }
+        path = f"/api/v1/tasks/{tasks[0]['task_id']}/qtest-upload"
+        repeated = client.post(path, json=body)
+        assert repeated.status_code == 200, repeated.text
+        assert repeated.json()["success"] and len(repeated.json()["already_uploaded"]) == 1
+        assert repeated.json()["destination"]["module_id"] == 690
+    with TestClient(create_app(config)) as client:
+        assert client.post("/api/v1/connections/qtest", json={
+            "project_id": 71, "token": "synthetic-token",
+        }).status_code == 200
+        resumed = client.post(path, json=body)
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["destination"]["module_id"] == 690
+        assert len(resumed.json()["already_uploaded"]) == 1
+    assert created_modules == [690, 691]
+    assert len(remote_records) == 2
+    assert not any(request.method == "GET" and request.url.path.endswith("/modules") for request in requests)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "server-error", "invalid-response"])
+def test_application_folder_uncertain_creation_blocks_duplicate_retry(tmp_path, monkeypatch, failure):
+    path = tmp_path / "tip.sqlite3"
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        assert request.method == "POST"
+        if failure == "timeout":
+            raise httpx.ReadTimeout("Synthetic timeout", request=request)
+        return httpx.Response(500 if failure == "server-error" else 201, json={"id": "unknown"})
+
+    use_qtest_server(monkeypatch, handle)
+    with pytest.raises(qtest.QTestError):
+        qtest.ensure_application_upload_module(Store(path), "https://qtest.example", "report", 71, "token", "Payments")
+    with pytest.raises(qtest.QTestError, match="outcome is uncertain"):
+        qtest.ensure_application_upload_module(Store(path), "https://qtest.example", "report", 71, "token", "Payments")
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("status", [403, 409])
+def test_application_folder_rejected_creation_can_be_retried_without_renaming(tmp_path, monkeypatch, status):
+    store = Store(tmp_path / "tip.sqlite3")
+    requests = []
+    module = {"id": 69, "name": "Payments", "parent_id": 987}
+
+    def handle(request):
+        requests.append(request)
+        if request.method == "POST":
+            assert json.loads(request.content) == {"name": "Payments"}
+            assert not request.url.params
+            return httpx.Response(status if len(requests) == 1 else 201, json=module)
+        return httpx.Response(200, json=module)
+
+    use_qtest_server(monkeypatch, handle)
+    with pytest.raises(qtest.QTestError, match=f"HTTP {status}"):
+        qtest.ensure_application_upload_module(store, "https://qtest.example", "report", 71, "token", "Payments")
+    result = qtest.ensure_application_upload_module(store, "https://qtest.example", "report", 71, "token", "Payments")
+    assert result["module_id"] == 69
+    assert qtest.ensure_application_upload_module(store, "https://qtest.example", "report", 71, "token", "Payments") == result
+    assert sum(request.method == "POST" for request in requests) == 2
+
+
+def test_application_folder_confirmation_retry_reuses_saved_id(tmp_path, monkeypatch):
+    path = tmp_path / "tip.sqlite3"
+    requests = []
+    module = {"id": 69, "name": "Payments", "parent_id": 987}
+
+    def handle(request):
+        requests.append(request)
+        if request.method == "POST":
+            return httpx.Response(201, json=module)
+        return httpx.Response(503 if len(requests) == 2 else 200, json=module)
+
+    use_qtest_server(monkeypatch, handle)
+    with pytest.raises(qtest.QTestError, match="Cannot verify qTest module"):
+        qtest.ensure_application_upload_module(Store(path), "https://qtest.example", "report", 71, "token", "Payments")
+    result = qtest.ensure_application_upload_module(Store(path), "https://qtest.example", "report", 71, "token", "Payments")
+    assert result["module_id"] == 69
+    assert [request.method for request in requests] == ["POST", "GET", "GET"]
+
+
+def test_application_folder_concurrent_reservation_prevents_a_second_create(tmp_path, monkeypatch):
+    path = tmp_path / "tip.sqlite3"
+    first, second = Store(path), Store(path)
+    requests = []
+    module = {"id": 69, "name": "Payments", "parent_id": 987}
+
+    def handle(request):
+        requests.append(request)
+        if request.method == "POST":
+            with pytest.raises(qtest.QTestError, match="in progress"):
+                qtest.ensure_application_upload_module(second, "https://qtest.example", "report", 71, "token", "Payments")
+            return httpx.Response(201, json=module)
+        return httpx.Response(200, json=module)
+
+    use_qtest_server(monkeypatch, handle)
+    result = qtest.ensure_application_upload_module(first, "https://qtest.example", "report", 71, "token", "Payments")
+    assert result["module_id"] == 69
+    assert sum(request.method == "POST" for request in requests) == 1
+
+
+@pytest.mark.parametrize("module_id", [None, 42])
+def test_application_folder_preserves_legacy_upload_destinations(tmp_path, monkeypatch, module_id):
+    store = Store(tmp_path / "tip.sqlite3")
+    with store.connect() as db:
+        db.execute("INSERT INTO qtest_uploads VALUES (?, ?, ?, ?, 'created', ?)",
+                   ("report", "https://qtest.example", 71, "REQ-1", "101"))
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        assert request.method == "GET"
+        if request.url.path.endswith("/requirements/101"):
+            return httpx.Response(200, json={"id": 101, "parent_id": module_id})
+        assert request.url.path.endswith("/modules/42")
+        return httpx.Response(200, json={"id": 42, "name": "Legacy folder"})
+
+    use_qtest_server(monkeypatch, handle)
+    destination = qtest.ensure_application_upload_module(store, "https://qtest.example", "report", 71, "token", "Payments")
+    assert destination["module_id"] == module_id
+    assert destination["module_name"] == ("Legacy folder" if module_id else "Requirements / Project root")
+    assert qtest.ensure_application_upload_module(store, "https://qtest.example", "report", 71, "token", "Payments") == destination
+    assert all(request.method == "GET" for request in requests)
+
+
+def test_application_folder_does_not_replace_an_uncertain_legacy_upload(tmp_path, monkeypatch):
+    store = Store(tmp_path / "tip.sqlite3")
+    with store.connect() as db:
+        db.execute("INSERT INTO qtest_uploads VALUES (?, ?, ?, ?, 'pending', NULL)",
+                   ("report", "https://qtest.example", 71, "REQ-1"))
+    requests = []
+    use_qtest_server(monkeypatch, lambda request: requests.append(request))
+    with pytest.raises(qtest.QTestError, match="earlier qTest upload has an uncertain outcome"):
+        qtest.ensure_application_upload_module(store, "https://qtest.example", "report", 71, "token", "Payments")
+    assert not requests
+
+
 def test_application_catalog_uses_exact_active_field_and_all_pages(monkeypatch):
     requests = []
     first_page = [{"label": f"Inactive {index}", "value": index, "is_active": False} for index in range(100)]
@@ -1017,6 +1301,11 @@ def test_approved_metadata_preservation_endpoint_enforces_session_and_qtest_perm
         assert len(requests) == 2
         if write_status == 403:
             assert response.json()["created"] == []
+        else:
+            assert response.json()["created"][0]["qtest_url"] == (
+                "https://qtest.example/p/232/portal/project#tab=requirements&object=5&id=456"
+            )
+            assert response.json()["project_url"] == "https://qtest.example/p/232/portal/project#tab=requirements"
 
 
 def test_native_workbook_preserves_metadata_only_with_approval():

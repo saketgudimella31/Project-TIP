@@ -41,8 +41,9 @@
 @layer components {
   .page-frame { width: 100%; min-width: 0; animation: page-arrive 220ms ease-out both; }
   .page-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 1.5rem; padding-bottom: 1.5rem; border-bottom: 1px solid var(--color-border); }
-  .page-title { font-size: 2.25rem; font-weight: 650; line-height: 1.2; }
+  .page-title { font-size: clamp(1.75rem, 2.5vw, 2.25rem); font-weight: 650; line-height: 1.2; }
   .page-description { margin-top: 0.6rem; color: var(--color-muted-foreground); font-size: 1rem; }
+  .workflow-panel { min-width: 0; border: 1px solid var(--color-border); border-radius: 0.75rem; padding: 1.25rem; background: var(--color-card); }
   .credential-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 1.25rem; }
   .field-group { display: grid; gap: 0.5rem; min-width: 0; }
   .summary-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: 1.5rem; border-block: 1px solid var(--color-border); padding-block: 1.5rem; }
@@ -53,14 +54,16 @@
   .status-label[data-state="pending"] { background: #fff3da; color: #875713; }
   .status-label[data-state="failed"] { background: #fcecec; color: var(--color-destructive); }
   .wizard-actions { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding-block: 0.75rem; padding-bottom: max(0.75rem, env(safe-area-inset-bottom)); border-top: 1px solid var(--color-border); background-color: var(--color-background); }
-  .wizard-actions[data-step="0"] { position: sticky; bottom: 0; z-index: 10; }
-  .qtest-publish-layout { display: grid; align-items: start; gap: 2rem; }
+  .wizard-actions[data-step="0"] { position: sticky; bottom: 0; z-index: 10; justify-content: flex-end; }
+  .qtest-publish-layout { display: grid; align-items: start; gap: 1.5rem; }
   .qtest-connection-pane { min-width: 0; display: grid; gap: 1.25rem; }
-  .qtest-review-pane { min-width: 0; display: grid; gap: 1.25rem; padding-top: 1.5rem; border-top: 1px solid var(--color-border); }
+  .qtest-review-pane { min-width: 0; display: grid; gap: 1.25rem; }
   .qtest-pane-title { font-size: 1.125rem; font-weight: 650; line-height: 1.4; }
+  @media (min-width: 40rem) {
+    .workflow-panel { padding: 1.5rem; }
+  }
   @media (min-width: 64rem) {
-    .qtest-publish-layout { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 2.5rem; }
-    .qtest-review-pane { padding-top: 0; padding-left: 2.5rem; border-top: 0; border-left: 1px solid var(--color-border); }
+    .qtest-publish-layout { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
   }
 }
 

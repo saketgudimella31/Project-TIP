@@ -40,26 +40,54 @@ npm run dev -- --port 3001
 | Page | Route | Purpose |
 | --- | --- | --- |
 | Dashboard | `/` | Verify AI Gateway credentials and enter the wizard. |
-| Requirements | `/repositories` | Application/scope, source/evidence, and review/generate. |
+| Requirements | `/repositories` | Application/model, source/evidence, and review/generate. |
 | Analysis results | `/requirements?task=<task-id>` | Poll status, cancel a running analysis, download artifacts, and upload reviewed output to qTest. |
-| Tasks | `/tasks` | Inspect current processing tasks and cancel eligible tasks. |
+| Tasks | `/tasks` | Search saved task history, inspect outputs, download reports, and cancel eligible tasks. |
 | Metrics | `/metrics` | Display backend health and reported metrics. |
 
 Navigation order is Dashboard, Requirements, Tasks, Metrics. Non-dashboard pages
 require a freshly verified Gateway session. This is a local workflow gate, not
 multi-user authentication.
 
+The dashboard keeps the wizard's Continue action below the credential fields.
+It stays disabled until Gateway verification succeeds.
+
 ### Requirements Wizard
 
-1. **Application and scope**: enter the application, select scope and model, and
-   optionally adjust supported model parameters. The draft-memory project ID
-   remains visible and is optional. No extra draft-memory heading or dropdown is used.
+1. **Application and model**: enter the application, select scope and model, and
+   optionally adjust supported model parameters. When planning a qTest upload, use
+   the official application name that follows Fiserv naming standards, as noted
+   beneath Target application. Temperature accepts decimal values
+   and shows the effective configured default. Unverified models retain Gateway
+   defaults unless the user explicitly enables a manual override. There is no Back
+   button or draft-memory project field on this step.
 2. **Source and supporting evidence**: upload files, a folder, a ZIP archive, or
    use an authorized repository. Add design documents and existing requirements.
    Jira stories offer **Local upload** for JSON/TXT/MD or **Jira account** for
-   authenticated fetching by issue key. Switching modes retains selected files.
-3. **Review and generate**: review inputs and submit. The application opens the
-   separate results page instead of rendering the report underneath the wizard.
+   authenticated fetching by issue key in a modal. Switching modes or closing the
+   modal retains selected files. Both input panels have equal desktop widths and
+   display their purpose. Optional guidance adds to the existing default prompt.
+   Shared upload limits, the combined selection count, and the processing budget
+   appear once beside the Step 2 description on desktop and below it on smaller
+   screens. The limits apply across both upload sections and remain visible for
+   repository/server sources.
+3. **Review and generate**: review inputs and confirm submission. The warning
+   appears in a styled in-app dialog and explains that input steps 1-3 cannot be
+   revisited for this run. Cancel keeps the inputs editable. The application
+   opens separate status/results with those input steps locked.
+   Results can be reopened from Tasks; New analysis starts a fresh wizard.
+4. **Upload to qTest (optional)**: this step stays disabled until generation
+   succeeds. Open it from the progress navigation or **Continue to qTest upload**.
+   The dedicated step contains connection, report review, and upload controls,
+   without a second yes/no prompt. Back to generated files returns to downloads.
+
+The file-count and combined-byte allowances apply to source uploads and supporting
+evidence together, not separately to each panel. Supporting evidence also has a
+per-file byte cap, enforced by the browser and backend before queuing. These
+transport caps differ from extraction limits: uploaded code and code inside ZIPs
+have a decoded-character ceiling, ZIP entries are limited per archive, and source
+ZIP files share a processed-file allowance and an uploaded/expanded-content budget.
+All displayed values come from backend configuration.
 
 The application and model controls share a two-column desktop layout. On mobile
 they stack. Only Step 1 uses a sticky action row; evidence and review actions stay
@@ -68,27 +96,70 @@ in normal flow so they cannot cover input fields.
 ### Service Connections
 
 - **AI Gateway** is configured on the backend and verified on the dashboard.
-  Verification makes a small model request and can incur a charge.
-- **Jira** authentication is inside supporting evidence, not on the dashboard.
+  An in-app confirmation explains that verification makes a small model request
+  and can incur a charge. No request is sent until **Verify and connect** is
+  confirmed. Confirmation dialogs focus Cancel initially, support Escape/close,
+  and return focus to the action that opened them.
+  A connected session shows a compact status with secondary **Change connection**
+  and **Disconnect** actions; Continue remains the primary dashboard action.
+  Cancel changes discards unverified edits without replacing the saved session.
+  Successfully verified values remain masked while navigating this browser
+  session. They are held only in volatile memory outside the query cache, and
+  are cleared when the backend reports disconnection. Reloading the browser
+  clears the visible copies without retrieving secrets from the backend.
+- **Jira** authentication is in a popup opened from supporting evidence, not on the dashboard.
   The backend must have `TIP_JIRA_BASE_URL` configured. Basic and Bearer/PAT
   behavior follows the backend's configured authentication mode.
-- **qTest** authentication and destination selection are on successful analysis
-  results, not on the dashboard or in evidence-source choices. Users must review
-  the report before uploading. Connecting or resolving a destination does not
-  create requirements.
+- **qTest** is optional in wizard Step 4 after successful generation. Connect the
+  project and confirm report review before uploading. Each new report creates a
+  fresh folder directly under qTest Requirements, using the exact saved
+  **Target application** name. No timestamp is appended and no shared TIP folder
+  is used for new uploads. A different report creates a different folder even
+  for the same application. Retrying the same report reuses its saved folder,
+  including after a backend restart. Earlier uploaded reports retain their
+  original destinations; existing requirements are not moved.
+  Connecting alone never creates a folder or uploads requirements.
+  Pending connection/project edits block upload.
 
 The qTest results workspace shows **Connection** and **Report review** side by
 side on desktop and stacked on mobile. Connection controls remain visible without
-an expandable disclosure. Upload feedback shows the outcome with a status icon;
-per-record IDs and created/previously-imported/remaining counters are not rendered.
-Failure and partial-upload warnings remain visible. Backend tracking is unchanged.
-All values come from the current session, report, and upload response; no
-account-specific values are built in.
+an expandable disclosure. Upload feedback shows the outcome with
+a status icon and links confirmed requirements to their qTest records. Failure
+and partial-upload warnings remain visible. Backend duplicate tracking is unchanged.
+Backend error guidance is shown once. Interrupted network requests explicitly
+warn users to check qTest before retrying, and are never retried automatically.
+Project IDs and requirement counts come from the current session and report;
+no account-specific values are built in.
 
-Credentials are cleared from input fields after verification and retained only
-in backend process memory. Do not put credentials in frontend environment files,
-browser storage, query-cache data, source code, or screenshots. Backend restart
-or disconnect requires reconnecting.
+### Task History
+
+Tasks use a searchable, paginated table with task name, type, creation time,
+status/progress, output, and actions. Names are derived from saved application or
+repository metadata, including older tasks. Search and status filtering run on
+the backend across saved history, not just the current page. Summary counts cover
+all tasks; the pagination count covers matching tasks. Full report bodies are
+not downloaded for the table. Failed tasks show errors rather than download links.
+Task IDs and full errors are available under **Task details**. Result actions
+follow the status: **View progress**, **View failure**, or **Open results**.
+Requirements stays highlighted while viewing results and qTest upload.
+
+Operational errors show a short recovery instruction with expandable technical
+details. Application-name lookup failures do not prevent manual application entry.
+
+Jira and qTest tokens are cleared from their input fields after verification.
+Gateway values remain masked in volatile UI memory as described above; the
+backend retains verified credentials only in process memory. Do not put
+credentials in frontend environment files, browser storage, query-cache data,
+source code, or screenshots. Backend restart or disconnect requires reconnecting.
+
+### Workflow Metrics
+
+Metrics prioritizes completed/failed analyses, success rate, and recorded generation
+time across saved history. Cancelled runs are excluded
+from success rate. Average generation time uses only successful runs with a
+recorded duration. Missing data is never presented as a zero success rate or
+zero-second processing time. Storage, graph, and raw Prometheus
+data remain available under **System diagnostics**.
 
 ## Development Map
 
@@ -101,7 +172,7 @@ or disconnect requires reconnecting.
 | [src/routes/requirements.tsx](src/routes/requirements.tsx) | Wizard validation, submission, and analysis results. |
 | [src/components/connection-settings.tsx](src/components/connection-settings.tsx) | Shared service connection controls. |
 | [src/components/supporting-evidence.tsx](src/components/supporting-evidence.tsx) | Local/Jira story selection and evidence fetching. |
-| [src/components/document-download.tsx](src/components/document-download.tsx) | Artifact links, automatic DOCX download, and reviewed qTest upload. |
+| [src/components/document-download.tsx](src/components/document-download.tsx) | User-initiated artifact downloads and reviewed qTest upload. |
 | [src/lib/requirements-api.ts](src/lib/requirements-api.ts) | Typed TIP API client. |
 | [src/lib/platform-api.ts](src/lib/platform-api.ts) | Health, task, and metrics client. |
 | [src/styles.css](src/styles.css) | Shared typography, colors, layout, and status styles. |

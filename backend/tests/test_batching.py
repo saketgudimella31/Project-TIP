@@ -14,7 +14,7 @@ from tip.validation import (
     validate_result,
 )
 
-from .fixtures import sample_result
+from .fixtures import SyntheticConsolidationGateway, sample_result
 
 
 def context():
@@ -267,6 +267,80 @@ def test_final_validation_rejects_inconsistent_results(defect):
         validate_final_analysis(result)
 
 
+@pytest.mark.parametrize("defect, errors", [
+    ("missing", {"missing": ["HLR-001"], "duplicate": [], "unknown": []}),
+    ("unknown", {"missing": ["HLR-001"], "duplicate": [], "unknown": ["unknown"]}),
+    ("duplicate", {"missing": [], "duplicate": ["HLR-001"], "unknown": []}),
+    ("parent-child", {"missing": [], "duplicate": ["HLR-001"], "unknown": []}),
+    ("merged-alias", {"missing": ["HLR-001"], "duplicate": [], "unknown": ["HLR-002"]}),
+])
+def test_consolidation_repairs_candidate_accounting_without_losing_evidence(defect, errors):
+    result = sample_result("Orders", context(), [artifact("orders.py", "def orders(): pass")])
+    if defect == "merged-alias":
+        result.highLevelRequirements.append(result.highLevelRequirements[0].model_copy(deep=True, update={"id": "HLR-002"}))
+        result.requirementsToDesignTraceability.append(result.requirementsToDesignTraceability[0].model_copy(
+            deep=True, update={"requirementId": "HLR-002"},
+        ))
+    original = result.model_dump()
+    calls = []
+
+    def complete(prompt, payload, **kwargs):
+        calls.append(payload)
+        plan = SyntheticConsolidationGateway().complete_json(prompt, payload, **kwargs)
+        if len(calls) == 1:
+            capability = plan["capabilities"][0]
+            if defect == "missing":
+                plan["capabilities"] = []
+            elif defect == "unknown":
+                capability["members"] = ["unknown"]
+            elif defect == "duplicate":
+                capability["members"] *= 2
+            elif defect == "parent-child":
+                capability["children"] = [{
+                    key: capability[key] for key in ("name", "requirement", "acceptanceCriterion", "members")
+                }]
+            else:
+                capability["members"] = ["HLR-002"]
+        else:
+            assert payload["candidateReferenceErrors"] == errors
+            assert payload["previousPlan"]
+            assert payload["candidates"] == calls[0]["candidates"]
+            assert payload["finalScope"] == calls[0]["finalScope"]
+            assert kwargs["max_output_tokens"] == 4096
+        return plan
+
+    merged, audit = consolidate_analysis(result, complete, output_cap=4096)
+    assert len(calls) == 2
+    assert audit["candidateCorrectionAttempts"] == 1
+    assert audit["candidateMappings"][0]["candidateReferences"] == (
+        ["HLR-001", "HLR-002"] if defect == "merged-alias" else ["HLR-001"]
+    )
+    assert merged.highLevelRequirements[0].sourceEvidence == result.highLevelRequirements[0].sourceEvidence
+    assert merged.requirementsToDesignTraceability[0].sourceEvidence == merged.highLevelRequirements[0].sourceEvidence
+    assert result.model_dump() == original
+
+
+def test_candidate_correction_revalidates_schema_before_using_second_attempt():
+    result = sample_result("Orders", context(), [artifact("orders.py", "def orders(): pass")])
+    calls = []
+
+    def complete(prompt, payload, **kwargs):
+        calls.append(payload)
+        plan = SyntheticConsolidationGateway().complete_json(prompt, payload, **kwargs)
+        if len(calls) == 1:
+            plan["capabilities"] = []
+        elif len(calls) == 2:
+            return {"unexpected": "not the consolidation response schema"}
+        else:
+            assert "schema" in payload["candidateReferenceErrors"]
+            assert payload["candidates"] == calls[0]["candidates"]
+        return plan
+
+    merged, audit = consolidate_analysis(result, complete, output_cap=4096)
+    assert len(calls) == 3 and audit["candidateCorrectionAttempts"] == 2
+    assert len(merged.highLevelRequirements) == 1
+
+
 @pytest.mark.parametrize("members", [[], ["unknown"], ["HLR-001", "HLR-001"]])
 def test_final_consolidation_rejects_missing_unknown_or_duplicate_members(members):
     result = sample_result("Orders", context(), [artifact("orders.py", "def orders(): pass")])
@@ -277,8 +351,15 @@ def test_final_consolidation_rejects_missing_unknown_or_duplicate_members(member
             "acceptanceCriterion": "Orders are displayed.", "members": members, "children": [],
         }], "reviewItems": [],
     }
-    with pytest.raises(ValueError):
-        consolidate_analysis(result, lambda *args, **kwargs: plan, output_cap=4096)
+    calls = []
+
+    def complete(prompt, payload, **kwargs):
+        calls.append(payload)
+        return plan
+
+    with pytest.raises(ValueError, match="after 2 correction attempts; no report was published"):
+        consolidate_analysis(result, complete, output_cap=4096)
+    assert len(calls) == 3
 
 
 def test_accumulator_merges_batch_evidence_diagrams_and_traceability():

@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { AxiosHeaders } from 'axios'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -19,10 +20,12 @@ function taskResponse(data: AnalysisTask): Awaited<ReturnType<typeof requirement
 }
 
 function wizard(connected = true, taskId?: string, qtestProjectId: number | null = null,
-  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  configurationOverrides: Partial<Configuration> = {}) {
   vi.spyOn(requirementsApi, 'configuration').mockResolvedValue({ data: {
     gateway_configured: true, gateway_auth_configured: connected, persistence_configured: true,
     jira_configured: true, server_directories_enabled: true, max_files: 500, max_upload_bytes: 100000,
+    ...configurationOverrides,
   } as Configuration } as Awaited<ReturnType<typeof requirementsApi.configuration>>)
   vi.spyOn(requirementsApi, 'connections').mockResolvedValue({
     gateway_connected: connected, gateway_configured: true, jira_configured: true, jira_connected: false,
@@ -38,6 +41,7 @@ function wizard(connected = true, taskId?: string, qtestProjectId: number | null
       supports_temperature: false, temperature_min: 0, temperature_max: 2,
       defaults: { max_output_tokens: 1000, request_timeout_seconds: 180 } },
   ])
+  vi.spyOn(requirementsApi, 'qtestModules').mockImplementation(async (project_id) => ({ project_id, modules: [] }))
   vi.spyOn(requirementsApi, 'tasks').mockResolvedValue({ data: { tasks: [] }, status: 200,
     statusText: 'OK', headers: {}, config: { headers: new AxiosHeaders() } })
   vi.spyOn(requirementsApi, 'submit').mockResolvedValue({ data: { task_id: 'new-task' } } as Awaited<ReturnType<typeof requirementsApi.submit>>)
@@ -60,6 +64,13 @@ function reviewInputs() {
   next()
   fireEvent.change(screen.getByLabelText('Design documents'), { target: { files: [new File(['Design'], 'design.txt')] } })
   next()
+}
+
+function generateRequirements() {
+  fireEvent.click(screen.getByRole('button', { name: 'Generate requirements' }))
+  const dialog = screen.getByRole('dialog', { name: 'Generate requirements?' })
+  expect(requirementsApi.submit).not.toHaveBeenCalled()
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Generate requirements' }))
 }
 
 it('does not load or display the saved-analysis panel', async () => {
@@ -150,11 +161,11 @@ it('does not request application names without a qTest connection', () => {
   expect(screen.queryByRole('button', { name: 'Refresh qTest applications' })).toBeNull()
 })
 
-it('does not show the qTest name reminder for the target application', () => {
+it('explains Fiserv application naming for planned qTest uploads', () => {
   wizard()
-  const reminder = 'If you plan to upload requirements to qTest, make sure the target application name exactly matches an Application name supported by qTest.'
-  expect(screen.queryByText(reminder)).not.toBeInTheDocument()
-  expect(screen.getByLabelText('Target application')).not.toHaveAttribute('aria-describedby')
+  const reminder = 'If you plan to upload to qTest, use the official application name that follows Fiserv naming standards.'
+  expect(screen.getByText(reminder)).toBeVisible()
+  expect(screen.getByLabelText('Target application')).toHaveAccessibleDescription(reminder)
 })
 
 it('gives optional analysis guidance its own input area and character count', async () => {
@@ -184,6 +195,10 @@ it('shows failed analysis details without duplicate status text or an active pro
   expect(await screen.findByRole('heading', { name: 'Analysis status' })).toBeVisible()
   expect(screen.getAllByText(/^failed$/i)).toHaveLength(1)
   expect(screen.getByRole('alert')).toHaveTextContent(error)
+  expect(screen.getByRole('alert')).toHaveTextContent('use New analysis to try again')
+  expect(screen.getByText(error)).not.toBeVisible()
+  fireEvent.click(within(screen.getByRole('alert')).getByText('Technical details'))
+  expect(screen.getByText(error)).toBeVisible()
   expect(screen.queryByRole('progressbar', { name: 'Analysis progress' })).toBeNull()
 })
 
@@ -204,9 +219,9 @@ it('keeps downloads and status without displaying generated report content', asy
   expect(screen.getByRole('heading', { name: 'Analysis results' })).toBeVisible()
   expect(screen.queryByLabelText('Target application')).toBeNull()
   expect(screen.queryByLabelText('Model')).toBeNull()
-  expect(await screen.findByRole('link', { name: /Final requirements DOCX/ })).toBeVisible()
-  expect(screen.getByRole('link', { name: /qTest requirements XLSX/ })).toBeVisible()
-  expect(screen.getByRole('link', { name: /Canonical requirements JSON/ })).toBeVisible()
+  expect(await screen.findByRole('link', { name: 'Download final requirements DOCX' })).toBeVisible()
+  expect(screen.getByRole('link', { name: 'Download qTest requirements XLSX' })).toBeVisible()
+  expect(screen.getByRole('link', { name: 'Download canonical requirements JSON' })).toBeVisible()
   expect(screen.getByRole('link', { name: /Download all artifacts/ })).toBeVisible()
   expect(screen.getByRole('heading', { name: 'Analysis status' })).toBeVisible()
   expect(screen.queryByText(/Private/)).not.toBeInTheDocument()
@@ -214,6 +229,11 @@ it('keeps downloads and status without displaying generated report content', asy
   expect(screen.queryByRole('heading', { name: 'Non-functional requirements' })).not.toBeInTheDocument()
   expect(screen.queryByRole('heading', { name: 'Warnings and scope limitations' })).not.toBeInTheDocument()
   expect(upload).not.toHaveBeenCalled()
+  for (const button of within(screen.getByRole('navigation', { name: 'Requirements progress' })).getAllByRole('button').slice(0, 3)) {
+    expect(button).toBeDisabled()
+  }
+  expect(screen.getByRole('button', { name: 'Step 4: Upload to qTest' })).toBeEnabled()
+  expect(screen.queryByRole('radio', { name: 'Yes, upload to qTest' })).toBeNull()
 })
 
 it('connects qTest and uploads reviewed requirements from the separate results page', async () => {
@@ -246,6 +266,12 @@ it('connects qTest and uploads reviewed requirements from the separate results p
   })
   const newAnalysis = wizard(true, 'ready-task')
   expect(await screen.findByText('1 requirement in the generated report')).toBeVisible()
+  expect(screen.queryByLabelText('qTest API token')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Continue to qTest upload' }))
+  expect(screen.getByRole('heading', { name: 'Upload to qTest', level: 1 })).toHaveFocus()
+  expect(screen.getByRole('button', { name: 'Step 4: Upload to qTest' })).toHaveAttribute('aria-current', 'step')
+  expect(screen.queryByRole('radio', { name: 'Yes, upload to qTest' })).toBeNull()
+  expect(screen.getAllByRole('heading', { name: 'Upload to qTest' })).toHaveLength(1)
   const review = screen.getByRole('checkbox', { name: 'I have reviewed all requirements in this report.' })
   expect(review).toBeDisabled()
   expect(screen.getByRole('button', { name: 'Upload to qTest' })).toBeDisabled()
@@ -254,6 +280,8 @@ it('connects qTest and uploads reviewed requirements from the separate results p
   fireEvent.click(screen.getByRole('button', { name: 'Verify and connect' }))
   await waitFor(() => expect(review).toBeEnabled())
   expect(screen.getByRole('button', { name: 'Upload to qTest' })).toBeDisabled()
+  expect(screen.queryByLabelText('Destination module')).toBeNull()
+  expect(requirementsApi.qtestModules).not.toHaveBeenCalled()
   fireEvent.click(review)
   fireEvent.click(screen.getByRole('button', { name: 'Upload to qTest' }))
   await waitFor(() => expect(upload).toHaveBeenCalledExactlyOnceWith('ready-task', 7, null, undefined, false, false, true, true))
@@ -272,11 +300,15 @@ async function openModelSettings() {
 it('shows only basic model controls without an advanced section or another gateway check', async () => {
   const authenticate = vi.spyOn(requirementsApi, 'connectGateway')
   await openModelSettings()
-  expect(screen.getByRole('heading', { name: /Step 1 of 3/ })).toBeInTheDocument()
+  expect(screen.getByRole('heading', { name: /Step 1 of 4/ })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Step 4: Upload to qTest' })).toBeDisabled()
   expect(screen.getByRole('region', { name: 'Application and analysis scope' })).toBeVisible()
   expect(screen.getByRole('region', { name: 'Model settings' })).toBeVisible()
-  expect(screen.getByLabelText(/Project ID for draft memories/)).toBeVisible()
-  expect(screen.getByLabelText(/Project ID for draft memories/).closest('details')).toBeNull()
+  expect(screen.queryByLabelText(/Project ID for draft memories/)).toBeNull()
+  expect(screen.queryByText('Leave blank to disable saving.')).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Back' })).toBeNull()
+  expect(screen.getByRole('button', { name: 'Application and model' })).toBeEnabled()
+  expect(screen.getByRole('button', { name: 'Review and generate' })).toBeDisabled()
   expect(screen.queryByRole('heading', { name: 'Draft memories (optional)' })).toBeNull()
   expect(screen.getByLabelText('Target application')).toBeVisible()
   expect(screen.getByLabelText('Model')).toBeVisible()
@@ -315,7 +347,6 @@ it('validates each step, preserves inputs on Back, reviews and submits one model
   next()
   expect(screen.getByRole('alert')).toHaveTextContent('Enter the target application')
   fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
-  fireEvent.change(screen.getByLabelText(/Project ID for draft memories/), { target: { value: 'draft-project' } })
   await selectModel()
   fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: '1.5' } })
   next()
@@ -333,14 +364,15 @@ it('validates each step, preserves inputs on Back, reviews and submits one model
   expect(screen.getByLabelText('Enter your prompt to guide the analysis process')).toHaveValue('Explain payment flows')
   expect(screen.getByRole('list', { name: 'Design documents files' })).toHaveTextContent('design.txt')
   next()
-  expect(screen.getByRole('heading', { name: /Step 3 of 3/ })).toHaveFocus()
+  expect(screen.getByRole('heading', { name: /Step 3 of 4/ })).toHaveFocus()
   expect(screen.getAllByText('Explain payment flows').find((element) => element.tagName === 'DD')).toBeVisible()
-  fireEvent.click(screen.getByRole('button', { name: 'Generate requirements' }))
-  await waitFor(() => expect(onTaskChange).toHaveBeenCalledWith('new-task', true))
+  generateRequirements()
+  await waitFor(() => expect(onTaskChange).toHaveBeenCalledExactlyOnceWith('new-task'))
   expect(requirementsApi.submit).toHaveBeenCalledWith(expect.objectContaining({
-    target_application: 'Payments', memory_project_id: 'draft-project',
+    target_application: 'Payments',
     model: 'configured-b', temperature: undefined, focus: 'Explain payment flows',
   }), expect.objectContaining({ design_files: [expect.any(File)] }))
+  expect(vi.mocked(requirementsApi.submit).mock.calls[0][0]).not.toHaveProperty('memory_project_id')
 })
 
 it('validates, reviews, and submits basic settings without advanced overrides', async () => {
@@ -353,18 +385,19 @@ it('validates, reviews, and submits basic settings without advanced overrides', 
   next()
   expect(screen.getByRole('alert')).toHaveTextContent('output cap')
   fireEvent.change(screen.getByLabelText('Maximum output tokens'), { target: { value: '1500' } })
-  fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: '0.3' } })
+  fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: '0.375' } })
+  expect(screen.getByLabelText('Temperature')).toBeValid()
   reviewInputs()
   expect(screen.getByText('1,500')).toBeVisible()
   fireEvent.click(screen.getByRole('button', { name: 'Back' }))
   fireEvent.click(screen.getByRole('button', { name: 'Back' }))
-  expect(screen.getByLabelText('Temperature')).toHaveValue(0.3)
+  expect(screen.getByLabelText('Temperature')).toHaveValue(0.375)
   expect(screen.getByLabelText('Maximum output tokens')).toHaveValue(1500)
   next()
   next()
-  fireEvent.click(screen.getByRole('button', { name: 'Generate requirements' }))
+  generateRequirements()
   await waitFor(() => expect(requirementsApi.submit).toHaveBeenCalledWith(expect.objectContaining({
-    model: 'configured-a', temperature: 0.3, max_output_tokens: 1500,
+    model: 'configured-a', temperature: 0.375, max_output_tokens: 1500,
   }), expect.anything()))
   const submitted = vi.mocked(requirementsApi.submit).mock.calls[0][0]
   for (const field of ['request_timeout_seconds', 'top_p', 'reasoning_effort', 'verbosity']) {
@@ -379,7 +412,7 @@ it.each([
   wizard()
   fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
   await selectModel('configured-b')
-  fireEvent.click(screen.getByLabelText('Manual temperature override'))
+  fireEvent.click(screen.getByLabelText('Manually edit temperature'))
   fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: String(parameters.temperature) } })
   fireEvent.change(screen.getByLabelText('Maximum output tokens'), { target: { value: '950' } })
   reviewInputs()
@@ -388,7 +421,7 @@ it.each([
   expect(screen.getByLabelText('Temperature')).toHaveValue(parameters.temperature)
   next()
   next()
-  fireEvent.click(screen.getByRole('button', { name: 'Generate requirements' }))
+  generateRequirements()
   await waitFor(() => expect(requirementsApi.submit).toHaveBeenCalledWith(expect.objectContaining({
     ...parameters, model: 'configured-b', allow_unverified_parameters: true,
     max_output_tokens: 950,
@@ -407,7 +440,7 @@ it('resets overrides and clears model-specific values when switching models', as
   expect(screen.getByLabelText('Maximum output tokens')).toHaveValue(1000)
   fireEvent.click(screen.getByRole('button', { name: 'Reset model settings' }))
   reviewInputs()
-  fireEvent.click(screen.getByRole('button', { name: 'Generate requirements' }))
+  generateRequirements()
   await waitFor(() => expect(requirementsApi.submit).toHaveBeenCalledWith(expect.objectContaining({
     model: 'configured-b', temperature: undefined, max_output_tokens: undefined,
   }), expect.anything()))
@@ -418,7 +451,7 @@ it('unlocks manual temperature and submits its entered value only after opt-in',
   fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
   await selectModel('configured-b')
   expect(screen.getByLabelText('Temperature')).toBeDisabled()
-  fireEvent.click(screen.getByLabelText('Manual temperature override'))
+  fireEvent.click(screen.getByLabelText('Manually edit temperature'))
   expect(screen.getByLabelText('Temperature')).toBeEnabled()
   fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: '0.4' } })
   reviewInputs()
@@ -426,10 +459,10 @@ it('unlocks manual temperature and submits its entered value only after opt-in',
   fireEvent.click(screen.getByRole('button', { name: 'Back' }))
   fireEvent.click(screen.getByRole('button', { name: 'Back' }))
   expect(screen.getByLabelText('Temperature')).toHaveValue(0.4)
-  expect(screen.getByLabelText('Manual temperature override')).toBeChecked()
+  expect(screen.getByLabelText('Manually edit temperature')).toBeChecked()
   next()
   next()
-  fireEvent.click(screen.getByRole('button', { name: 'Generate requirements' }))
+  generateRequirements()
   await waitFor(() => expect(requirementsApi.submit).toHaveBeenCalledWith(expect.objectContaining({
     model: 'configured-b', allow_unverified_parameters: true, temperature: 0.4,
   }), expect.anything()))
@@ -440,15 +473,15 @@ it('clears unverified values when manual overrides are disabled, reset, or switc
   fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
   await selectModel('configured-b')
   for (const action of ['disable', 'reset', 'switch']) {
-    fireEvent.click(screen.getByLabelText('Manual temperature override'))
+    fireEvent.click(screen.getByLabelText('Manually edit temperature'))
     fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: '0.4' } })
-    if (action === 'disable') fireEvent.click(screen.getByLabelText('Manual temperature override'))
+    if (action === 'disable') fireEvent.click(screen.getByLabelText('Manually edit temperature'))
     else if (action === 'reset') fireEvent.click(screen.getByRole('button', { name: 'Reset model settings' }))
     else {
       fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'configured-a' } })
       fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'configured-b' } })
     }
-    expect(screen.getByLabelText('Manual temperature override')).not.toBeChecked()
+    expect(screen.getByLabelText('Manually edit temperature')).not.toBeChecked()
     expect(screen.getByLabelText('Temperature')).toBeDisabled()
     expect(screen.getByLabelText('Temperature')).toHaveValue(null)
   }
@@ -474,6 +507,7 @@ it('keeps the prompt for all sources and requires authentication before fetching
   fireEvent.click(screen.getByRole('radio', { name: 'Jira account' }))
   fireEvent.change(screen.getByLabelText('Jira issue keys'), { target: { value: 'TIP-123' } })
   expect(screen.getByRole('button', { name: 'Fetch stories' })).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: 'Close dialog' }))
   next()
   expect(screen.getByRole('alert')).toHaveTextContent('Provide source code, supporting evidence, or both')
   expect(requirementsApi.submit).not.toHaveBeenCalled()
@@ -511,8 +545,8 @@ it('authenticates Jira for evidence and reserves qTest for uploading the result'
   await waitFor(() => expect(screen.getByRole('list', { name: 'Jira stories files' })).toHaveTextContent(filename))
   expect(fetch).toHaveBeenCalledExactlyOnceWith(['TIP-123'])
   next()
-  expect(screen.getByRole('heading', { name: /Step 3 of 3/ })).toBeVisible()
-  fireEvent.click(screen.getByRole('button', { name: 'Generate requirements' }))
+  expect(screen.getByRole('heading', { name: /Step 3 of 4/ })).toBeVisible()
+  generateRequirements()
   await waitFor(() => expect(requirementsApi.submit).toHaveBeenCalledWith(expect.objectContaining({ jira_issue_keys: [] }),
     expect.objectContaining({ story_files: [expect.any(File)] })))
   expect(upload).not.toHaveBeenCalled()
@@ -533,7 +567,9 @@ it('offers local upload or Jira account under Jira stories without hiding other 
   const story = new File(['Local story evidence'], 'local-story.md', { type: 'text/markdown' })
   fireEvent.change(screen.getByLabelText('Jira stories'), { target: { files: [story] } })
   fireEvent.click(within(choices).getByRole('radio', { name: 'Jira account' }))
+  expect(screen.getByRole('dialog', { name: 'Jira account' })).toBeVisible()
   expect(screen.getByLabelText('Jira API token or personal access token')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Close dialog' }))
   expect(screen.getByRole('button', { name: 'Upload designs' })).toBeVisible()
   expect(screen.getByRole('button', { name: 'Upload requirements' })).toBeVisible()
   expect(screen.queryByRole('button', { name: 'Upload stories' })).toBeNull()
@@ -542,18 +578,125 @@ it('offers local upload or Jira account under Jira stories without hiding other 
   expect(screen.getByRole('button', { name: 'Upload stories' })).toBeVisible()
   expect(screen.queryByLabelText('Jira API token or personal access token')).toBeNull()
   next()
-  fireEvent.click(screen.getByRole('button', { name: 'Generate requirements' }))
+  generateRequirements()
   await waitFor(() => expect(requirementsApi.submit).toHaveBeenCalledWith(expect.anything(),
     expect.objectContaining({ story_files: [story] })))
   expect(fetch).not.toHaveBeenCalled()
   expect(connect).not.toHaveBeenCalled()
 })
 
-it('requires a verified gateway before leaving application and scope', async () => {
+it('requires a verified gateway before leaving application and model', async () => {
   wizard(false)
   fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
   await selectModel()
   next()
   expect(screen.getAllByRole('alert').some((alert) => alert.textContent?.includes('Verify and connect AI Gateway'))).toBe(true)
   expect(requirementsApi.submit).not.toHaveBeenCalled()
+})
+
+it('keeps inputs editable when generation is cancelled, then locks them after submission', async () => {
+  const user = userEvent.setup()
+  const browserConfirm = vi.spyOn(window, 'confirm')
+  const onTaskChange = wizard()
+  fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
+  await selectModel()
+  reviewInputs()
+  const generate = screen.getByRole('button', { name: 'Generate requirements' })
+  await user.click(generate)
+  const dialog = screen.getByRole('dialog', { name: 'Generate requirements?' })
+  expect(dialog).toHaveAccessibleDescription(/cannot revisit steps 1-3/)
+  expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus()
+  expect(requirementsApi.submit).not.toHaveBeenCalled()
+  await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+  await waitFor(() => expect(generate).toHaveFocus())
+  expect(screen.getByRole('button', { name: 'Back' })).toBeEnabled()
+  generateRequirements()
+  await waitFor(() => expect(onTaskChange).toHaveBeenCalledOnce())
+  expect(browserConfirm).not.toHaveBeenCalled()
+  expect(screen.getByRole('button', { name: 'Back' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Application and model' })).toBeDisabled()
+})
+
+it('shows one shared upload summary beside the step description without redundant evidence captions', async () => {
+  wizard(true, undefined, null, undefined, { max_upload_bytes: 5_000_000_000, max_extracted_bytes: 10_000_000_000 })
+  fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
+  await selectModel()
+  next()
+  const source = screen.getByRole('region', { name: 'Source code inputs' })
+  const overview = screen.getByRole('region', { name: /Step 2 of 4/ })
+  const limits = within(overview).getByRole('region', { name: 'Upload limits' })
+  expect(within(overview).getByText('Add source code, supporting documents, or both. Include guidance if you have a specific focus.')).toBeVisible()
+  expect(within(source).queryByRole('region', { name: 'Upload limits' })).toBeNull()
+  expect(limits.compareDocumentPosition(source) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
+  expect(limits).toHaveTextContent('Across both sections: maximum 500 uploaded files and 5 GB combined.')
+  expect(limits).toHaveTextContent('Processing budget: 10 GB total')
+  expect(screen.queryByText('Add designs to explain intended behavior and architecture.')).not.toBeInTheDocument()
+  expect(screen.queryByText('Add existing requirements to compare them with the supplied evidence.')).not.toBeInTheDocument()
+  fireEvent.change(screen.getByLabelText('Design documents'), { target: { files: [new File(['Design'], 'design.txt')] } })
+  expect(limits).toHaveTextContent('Selected: 1 file')
+  for (const value of ['repository', 'local', 'uploads']) {
+    fireEvent.change(screen.getByLabelText('Source'), { target: { value } })
+    expect(within(overview).getByRole('region', { name: 'Upload limits' })).toBeVisible()
+    expect(screen.getAllByRole('region', { name: 'Upload limits' })).toHaveLength(1)
+  }
+})
+
+it.each([
+  { limits: { max_files: 1 }, files: ['first.txt', 'second.txt'], content: 'Design', error: 'no more than 1 file' },
+  { limits: { max_upload_bytes: 10 }, files: ['design.txt'], content: 'Design content', error: '10 B combined' },
+  { limits: { max_supporting_file_bytes: 10 }, files: ['design.txt'], content: 'Design content', error: '10 B supporting-file limit' },
+])('shows active upload limits and blocks oversized evidence: $error', async ({ limits, files, content, error }) => {
+  wizard(true, undefined, null, undefined, limits)
+  fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
+  await selectModel()
+  next()
+  const limitsPanel = screen.getByRole('region', { name: 'Upload limits' })
+  expect(limitsPanel).toHaveTextContent(`${limits.max_files ?? 500} uploaded ${limits.max_files === 1 ? 'file' : 'files'}`)
+  fireEvent.change(screen.getByLabelText('Design documents'), {
+    target: { files: files.map((name) => new File([content], name)) },
+  })
+  expect(limitsPanel).toHaveTextContent(`Selected: ${files.length} ${files.length === 1 ? 'file' : 'files'}`)
+  next()
+  expect(screen.getByRole('alert')).toHaveTextContent(error)
+  expect(requirementsApi.submit).not.toHaveBeenCalled()
+})
+
+it.each([
+  { codeBytes: 8, evidenceBytes: 2, maxFiles: 2, error: '' },
+  { codeBytes: 9, evidenceBytes: 2, maxFiles: 2, error: '10 B combined' },
+  { codeBytes: 7, evidenceBytes: 3, maxFiles: 2, error: '2 B supporting-file limit' },
+  { codeBytes: 8, evidenceBytes: 2, maxFiles: 1, error: 'no more than 1 file' },
+])('shares upload allowances across panels without applying the evidence cap to code: %j', async ({ codeBytes, evidenceBytes, maxFiles, error }) => {
+  wizard(true, undefined, null, undefined, {
+    max_files: maxFiles, max_upload_bytes: 10, max_supporting_file_bytes: 2,
+  })
+  fireEvent.change(screen.getByLabelText('Target application'), { target: { value: 'Payments' } })
+  await selectModel()
+  next()
+  fireEvent.change(screen.getByLabelText('Code files'), {
+    target: { files: [new File(['x'.repeat(codeBytes)], 'source.py')] },
+  })
+  fireEvent.change(screen.getByLabelText('Design documents'), {
+    target: { files: [new File(['x'.repeat(evidenceBytes)], 'design.txt')] },
+  })
+  next()
+  if (error) {
+    expect(screen.getByRole('alert')).toHaveTextContent(error)
+    expect(requirementsApi.submit).not.toHaveBeenCalled()
+  } else {
+    expect(screen.getByRole('heading', { name: /Step 3 of 4/ })).toBeVisible()
+    generateRequirements()
+    await waitFor(() => expect(requirementsApi.submit).toHaveBeenCalledOnce())
+  }
+})
+
+it.each(['pending', 'running', 'failed'] as const)('keeps qTest step 4 locked while analysis is %s', async (status) => {
+  vi.spyOn(requirementsApi, 'task').mockResolvedValue(taskResponse({
+    task_id: 'not-ready', status, progress: 0, message: status, created_at: '2026-12-03T00:00:00Z',
+  }))
+  wizard(true, 'not-ready')
+  await screen.findByRole('region', { name: 'Analysis status' })
+  expect(screen.getByRole('button', { name: 'Step 4: Upload to qTest' })).toBeDisabled()
+  expect(screen.queryByRole('button', { name: 'Continue to qTest upload' })).toBeNull()
+  expect(screen.queryByRole('region', { name: 'qTest upload step' })).toBeNull()
 })

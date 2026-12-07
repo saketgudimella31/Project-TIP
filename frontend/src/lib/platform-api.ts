@@ -51,11 +51,17 @@ export interface ProjectMemory {
   memory_type: 'decision' | 'preference' | 'experience' | 'convention' | 'plan' | 'note'
 }
 
+export interface TaskHistory {
+  tasks: AnalysisTask[]
+  total_count: number
+  status_counts: Partial<Record<AnalysisTask['status'], number>>
+}
+
 export const platformApi = {
   health: async () => (await client.get<Health>('/health')).data,
   metrics: async () => (await client.get<string>('/metrics', { responseType: 'text' })).data,
-  tasks: async () => (await client.get<{ tasks: AnalysisTask[]; total_count: number }>(
-    '/tasks', { params: { limit: 1000 } },
+  tasks: async (params: { status?: AnalysisTask['status']; search?: string; offset?: number; limit?: number } = {}) => (await client.get<TaskHistory>(
+    '/tasks', { params: { limit: 25, include_result: false, ...params } },
   )).data,
   ingest: async (data: {
     repo_url?: string

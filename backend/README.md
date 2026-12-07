@@ -116,7 +116,8 @@ The running OpenAPI document is the exact request/response reference. Main group
 | Connections | `GET /api/v1/connections`; `POST` to `/gateway`, `/jira`, `/qtest`; `DELETE /{service}`. |
 | Model check | `POST /api/v1/connections/gateway/check`, with explicit confirmation. |
 | Jira evidence | `POST /api/v1/connections/jira/evidence`. |
-| qTest discovery | `GET /api/v1/connections/qtest/applications`, `/qtest/access`; `POST /qtest/resolve-module`. |
+| qTest discovery | `GET /api/v1/connections/qtest/applications`, `/qtest/access`, `/qtest/modules`; legacy `POST /qtest/resolve-module`. |
+| qTest destinations | `POST /api/v1/connections/qtest/destination`; explicitly confirmed `POST /qtest/modules` to create and select a module. |
 | Analysis | `POST /api/v1/analysis`, multipart form with `options` JSON and upload groups. |
 | Tasks | `GET /api/v1/tasks`, `/tasks/stats`, `/tasks/{task_id}`; `POST /tasks/{task_id}/cancel`. |
 | Artifacts | `GET /api/v1/tasks/{task_id}/analysis`, `/document`, `/qtest-xlsx`, `/artifacts.zip`. |
@@ -130,6 +131,18 @@ Some compatibility/maintenance routes remain API-only, including optional browse
 import and deletion operations. Route availability is not permission to invoke
 destructive operations. The current UI does not expose every backend route.
 
+`GET /api/v1/tasks` accepts `search` (up to 200 characters), `status`, `limit`,
+`offset`, and `include_result`. Search matches readable task names, application/
+repository metadata, and task IDs across saved history. `total_count` counts
+matching tasks, while `status_counts` covers all saved tasks. Each row includes
+`task_name`, `output_summary`, and `document_available` even with
+`include_result=false`; the table does not need full report bodies.
+
+Model profiles may set an approved `temperature_default` within their supported
+range. Otherwise supported models use `TIP_GATEWAY_TEMPERATURE`. Unsupported
+profiles omit temperature. Per-analysis overrides do not replace the configured
+default when switching models in an existing Gateway session.
+
 ## Analysis Inputs and Outputs
 
 Multipart upload groups are `code_files`, `design_files`, `requirements_files`,
@@ -137,6 +150,21 @@ and `story_files`. [tip/models.py](tip/models.py) defines `AnalysisOptions` and 
 strict evidence/output schemas. Supported inputs include readable source files,
 folders/ZIPs, authorized repositories, design DOCX/PDF/TXT/MD, requirement
 XLSX/XLS/TXT/MD, and story JSON/TXT/MD.
+
+`max_files` and `max_upload_bytes` apply to all multipart file groups combined
+(defaults: 500 files and 5,000,000,000 bytes). Each supporting-evidence file also
+has a `max_supporting_file_bytes` cap (default 50,000,000 bytes); oversized
+supporting files are rejected with HTTP 413 before an analysis task is queued.
+That per-supporting-file cap is not applied to source-code uploads.
+
+Upload acceptance is separate from extraction eligibility. Uploaded code files,
+including source ZIP members, are limited to `max_artifact_characters` decoded
+characters (default 150,000); oversized code is omitted with a warning.
+Source ZIPs share `max_archive_files` (50,000 by default), while
+`max_archive_entries` (100,000) applies per ZIP, including directories.
+The extractor's `max_extracted_bytes` budget (10,000,000,000) includes uploaded
+file sizes and expanded source ZIP content. Nested source archives are rejected.
+These settings are exposed by `/api/v1/configuration` for accurate UI guidance.
 
 Story JSON contains a nonempty array of records with `id`, `title`, and
 `description`; `acceptanceCriteria` and `priority` are optional. The Jira fetch
@@ -157,9 +185,25 @@ Input validation and extraction
 
 Raw source evidence is retained while reviewer-facing text is sanitized. Processing
 notes and candidate mappings stay in separate consolidation audit metadata.
+Missing, repeated, or unknown candidate references trigger at most two additional
+Gateway correction requests using the same authoritative candidate set. Each
+response is schema-checked and must account for every candidate exactly once.
+Correction requests are included in model-request metrics and recorded as
+`candidateCorrectionAttempts` in the consolidation audit.
 Invalid consolidation does not publish an appended or partially validated report.
 Generated requirements are candidates for human review, not independent proof of
 implementation or executed tests. Existing reports are not rewritten when prompts change.
+
+## Workflow metrics
+
+`GET /api/v1/metrics` exposes saved-history gauges for analysis task statuses
+and successful-analysis duration sums and sample counts.
+Analysis gauges exclude repository/document-processing tasks. Timings come from
+numeric, nonnegative `result.duration_ms` values on successful analysis tasks;
+missing timings are excluded rather than treated as zero. The frontend success
+rate excludes cancelled runs.
+
+Metrics are read-only and never trigger analysis, retry an upload, or contact qTest.
 
 ## Jira and qTest
 
@@ -171,10 +215,41 @@ identities, and returns no partial file list when a later story fails. The
 [root Jira API reference](../README.md#jira-story-backend) documents payloads and errors.
 
 qTest verification reads project identity without creating requirements. Upload
-reuses the verified project-bound session and selected module, requires report
+reuses the verified project-bound session and creates a fresh root-level module
+named exactly after the saved report's Target application. Every new report gets
+its own module, even when another module already has the same application name.
+No timestamp or shared TIP parent folder is added. It requires report
 review, validates the generated workbook and field mappings, and tracks confirmed
 creations for duplicate protection. Denied field metadata does not prove that
 creation is permitted. Partial or uncertain uploads must be checked before retrying.
+Module discovery reads the qTest module tree, including installations whose
+top-level modules refer to a project container that is not itself a listed module.
+When creation omits `parentId`, a positive project-container parent in the response
+is valid. TIP confirms the returned module ID and name with a separate GET, checks
+parent consistency, and still enforces any explicitly requested parent.
+The destination is reserved per report/server/project in SQLite. Its returned ID
+is saved before verification so a failed verification can be retried without
+creating another folder. Concurrent attempts and unknown creation outcomes
+cannot create a second folder for the same report. Definite creation rejections
+can be retried after fixing the cause. New report uploads reject a supplied
+Module ID rather than silently using a manually selected destination.
+
+Retries reuse the report's saved folder and skip confirmed requirements.
+For older upload history without a folder record, TIP verifies the existing
+requirements' original destination and retains it. Conflicting or uncertain
+legacy destinations stop the upload; existing requirements are never moved.
+If qTest rejects duplicate sibling names, that error is returned without silently
+renaming the application folder or reusing another report's folder.
+
+The legacy destination endpoints remain available for API callers. Selection
+verifies a module in the connected project; it does not override the per-report
+destination used by report upload. Explicit module creation requires `project_id`,
+`name` (1-500 characters), optional
+`parent_id`, and `confirmed=true`. It uses the documented qTest `POST /modules`
+with the optional `parentId` query parameter, validates the response, and saves
+the confirmed destination. It never uploads requirements or retries an uncertain
+creation. Connection changes and overlapping creation requests are rejected.
+Upload responses include project and per-record qTest links for confirmed records.
 The [root qTest reference](../README.md#limited-permission-api-import) explains the
 explicit observed-field fallback and its limitations.
 

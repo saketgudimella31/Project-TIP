@@ -68,35 +68,35 @@ it('forwards explicitly supplied field mappings without adding credentials', asy
   const mapping = { server_url: 'https://qtest.example', project_id: 232, object_type: 'requirements', fields: [] }
   await requirementsApi.uploadQtest('task', 232, undefined, mapping)
   expect(client.post).toHaveBeenCalledWith('/tasks/task/qtest-upload', {
-    project_id: 232, module_id: undefined, confirmed: true, field_mapping: mapping,
+    project_id: 232, module_id: null, confirmed: true, field_mapping: mapping,
   }, { timeout: 0 })
 })
 
 it('forwards explicit approval to preserve unmapped metadata', async () => {
   await requirementsApi.uploadQtest('task', 232, 42, undefined, true)
   expect(client.post).toHaveBeenCalledWith('/tasks/task/qtest-upload', {
-    project_id: 232, module_id: 42, confirmed: true, preserve_unmapped: true,
+    project_id: 232, module_id: null, confirmed: true, preserve_unmapped: true,
   }, { timeout: 0 })
 })
 
 it('forwards explicit approval for project-default fallback without credentials or fixed field IDs', async () => {
   await requirementsApi.uploadQtest('task', 71, 69, undefined, true, true)
   expect(client.post).toHaveBeenCalledWith('/tasks/task/qtest-upload', {
-    project_id: 71, module_id: 69, confirmed: true, preserve_unmapped: true, allow_project_defaults: true,
+    project_id: 71, module_id: null, confirmed: true, preserve_unmapped: true, allow_project_defaults: true,
   }, { timeout: 0 })
 })
 
 it('approves observed-field mapping without enabling the defaults-only fallback', async () => {
   await requirementsApi.uploadQtest('task', 71, 69, undefined, true, false, true)
   expect(client.post).toHaveBeenCalledWith('/tasks/task/qtest-upload', {
-    project_id: 71, module_id: 69, confirmed: true, preserve_unmapped: true, allow_observed_fields: true,
+    project_id: 71, module_id: null, confirmed: true, preserve_unmapped: true, allow_observed_fields: true,
   }, { timeout: 0 })
 })
 
 it('requests workbook-only Description without enabling metadata preservation', async () => {
   await requirementsApi.uploadQtest('task', 71, 69, undefined, false, false, true, true)
   expect(client.post).toHaveBeenCalledWith('/tasks/task/qtest-upload', {
-    project_id: 71, module_id: 69, confirmed: true, allow_observed_fields: true, omit_unmapped: true,
+    project_id: 71, module_id: null, confirmed: true, allow_observed_fields: true, omit_unmapped: true,
   }, { timeout: 0 })
 })
 
