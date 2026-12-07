@@ -68,214 +68,185 @@ export function SupportingEvidence({ uploads, onChange, onBusyChange, maxFileByt
   }
 
   return <div aria-label="Supporting evidence inputs" className="border-t border-secondary">
-    <div className="px-4 py-4 space-y-4">
-      <div className="space-y-1">
-        <h4 className="text-sm font-semibold text-foreground">Supporting evidence</h4>
-        <p className="text-xs text-muted-foreground">Upload design documents, requirements, or Jira stories to provide context for analysis</p>
-      </div>
-      <div className="space-y-0 rounded-lg border border-secondary bg-white overflow-hidden">
-        <button
-          onClick={() => setExpandedSections(s => ({ ...s, design: !s.design }))}
-          className="w-full flex items-center justify-between px-4 py-3 hover:bg-secondary/40 transition-colors"
-        >
-          <div className="flex items-center gap-3 flex-1">
-            <span className={`transition-transform duration-200 ${expandedSections.design ? 'rotate-90' : ''}`}>
-              <ChevronDown className="h-4 w-4 text-muted-foreground" />
-            </span>
-            <div className="flex flex-col gap-0.5 text-left">
-              <div className="text-sm font-semibold text-foreground">Design Documents</div>
-              {!expandedSections.design && <div className="text-xs text-muted-foreground">Architecture, diagrams, mockups</div>}
-            </div>
-          </div>
-        </button>
-        
-        {expandedSections.design && (
-          <div className="px-4 py-3 bg-secondary/20 border-t border-secondary space-y-3 animate-in fade-in-50 duration-200">
-            <div className="space-y-2">
-              <div className="text-sm text-muted-foreground font-medium">
-                Supported: DOCX, PDF, TXT, MD • Max 50 MB per file
-              </div>
-              <p className="text-xs text-muted-foreground leading-relaxed">
-                Use this section for system architecture diagrams, UI mockups, design specifications, and visual documentation.
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-blue-100 text-blue-800">Architecture</span>
-              <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-purple-100 text-purple-800">UI/UX</span>
-              <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-green-100 text-green-800">Diagrams</span>
-            </div>
-            <div className="mt-3 p-3 bg-blue-50 rounded border border-blue-200">
-              <p className="text-xs text-blue-900">💡 Tip: Include system architecture diagrams, wireframes, mockups, or design specifications to help analyze UI/UX impact</p>
-            </div>
-            <FileUpload id="design-files"
-                  title="" action="Upload" compact={false} formats=""
-              maxFileBytes={maxFileBytes}
-              accept=".docx,.pdf,.txt,.md" icon={FileText} files={uploads.design_files}
-              onChange={(files) => onChange((current) => ({ ...current, design_files: files }))}
-              ribbonMode={false} />
-          </div>
-        )}
-      </div>
-
-      {/* Requirements Section */}
-      <div className="border-b border-secondary last:border-b-0">
-        <button
-          onClick={() => setExpandedSections(s => ({ ...s, requirements: !s.requirements }))}
-          className="w-full flex items-center justify-between px-4 py-3 hover:bg-secondary/40 transition-colors"
-        >
-          <div className="flex items-center gap-3 flex-1">
-            <span className={`transition-transform duration-200 ${expandedSections.requirements ? 'rotate-90' : ''}`}>
-              <ChevronDown className="h-4 w-4 text-muted-foreground" />
-            </span>
-            <div className="flex flex-col gap-0.5 text-left">
-              <div className="text-sm font-semibold text-foreground">Requirements</div>
-              {!expandedSections.requirements && <div className="text-xs text-muted-foreground">Business specs, acceptance criteria</div>}
-            </div>
-          </div>
-        </button>
-        
-        {expandedSections.requirements && (
-          <div className="px-4 py-3 bg-secondary/20 border-t border-secondary space-y-3 animate-in fade-in-50 duration-200">
-            <div className="space-y-2">
-              <div className="text-sm text-muted-foreground font-medium">
-                Supported: XLSX, XLS, TXT, MD • Max 50 MB per file
-              </div>
-              <p className="text-xs text-muted-foreground leading-relaxed">
-                Use this section for business requirements, acceptance criteria, feature specifications, and requirement matrices.
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-blue-100 text-blue-800">Specifications</span>
-              <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-amber-100 text-amber-800">Business Rules</span>
-              <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-teal-100 text-teal-800">Acceptance Tests</span>
-            </div>
-            <div className="mt-3 p-3 bg-amber-50 rounded border border-amber-200">
-              <p className="text-xs text-amber-900">💡 Tip: Upload requirement documents, feature matrices, or acceptance criteria to validate test coverage</p>
-            </div>
-            <FileUpload id="requirements-files"
-                  title="" action="Upload" compact={false} formats=""
-              maxFileBytes={maxFileBytes}
-              accept=".xlsx,.xls,.txt,.md" icon={Sheet} files={uploads.requirements_files}
-              onChange={(files) => onChange((current) => ({ ...current, requirements_files: files }))}
-              ribbonMode={false} />
-          </div>
-        )}
-      </div>
-
-      {/* Jira Stories Section */}
+    <div className="px-4 py-4 space-y-3">
       <div>
-        <button
-          onClick={() => setExpandedSections(s => ({ ...s, jira: !s.jira }))}
-          className="w-full flex items-center justify-between px-4 py-3 hover:bg-secondary/40 transition-colors"
-        >
-          <div className="flex items-center gap-3 flex-1">
-            <span className={`transition-transform duration-200 ${expandedSections.jira ? 'rotate-90' : ''}`}>
-              <ChevronDown className="h-4 w-4 text-muted-foreground" />
-            </span>
-            <div className="flex flex-col gap-0.5 text-left">
-              <div className="text-sm font-semibold text-foreground">Jira Stories</div>
-              {!expandedSections.jira && <div className="text-xs text-muted-foreground">Import from Jira or upload locally</div>}
-            </div>
-          </div>
-        </button>
+        <h4 className="text-sm font-semibold text-foreground mb-3">Supporting evidence</h4>
+        <p className="text-xs text-muted-foreground mb-4">Upload design documents, requirements, or Jira stories to provide context for analysis</p>
         
-        {expandedSections.jira && (
-          <div className="px-4 py-3 bg-secondary/20 border-t border-secondary space-y-4 animate-in fade-in-50 duration-200">
-            {/* Choice Header */}
-            <div className="space-y-1">
-              <p className="text-sm font-semibold text-foreground">Select how to add stories</p>
-              <p className="text-xs text-muted-foreground">Choose local upload for files you have, or Jira to fetch stories directly from your project</p>
-            </div>
-
-            {/* Option 1: Upload Files */}
-            <label className="cursor-pointer block">
-              <input ref={jiraChoice} type="radio" name="jira-story-source" value="files" checked={source === 'files'} disabled={busy}
-                className="sr-only peer" onChange={() => {
-                  setSource('files'); setFailure(''); setMessage('')
-                }} />
-              <div className="peer-checked:ring-2 peer-checked:ring-primary peer-checked:ring-offset-2 rounded-lg border-2 peer-checked:border-primary border-secondary hover:border-primary/50 transition-all p-4 bg-white hover:bg-secondary/20">
-                <div className="flex items-start gap-4">
-                  {/* Selection Circle */}
-                  <div className="flex-shrink-0 mt-1">
-                    <span className="inline-flex h-5 w-5 rounded-full border-2 border-secondary peer-checked:border-primary peer-checked:bg-primary items-center justify-center bg-white">
-                      {source === 'files' && <span className="h-2 w-2 bg-white rounded-full"></span>}
-                    </span>
-                  </div>
-                  
-                  {/* Title and Description */}
-                  <div className="flex-1">
-                    <div className="flex items-center gap-2">
-                      <p className="font-semibold text-sm text-foreground">Upload Files</p>
-                      <span className="inline-flex px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 text-xs font-medium">Local</span>
-                    </div>
-                    <p className="text-xs text-muted-foreground mt-1">Upload JSON, TXT, or MD files from your computer (Max 50 MB per file)</p>
-                  </div>
+        {/* Compact Button-based Popover-Style Layout */}
+        <div className="space-y-2">
+          
+          {/* Design Documents - Compact Pop-out */}
+          <div className="border border-secondary rounded-lg bg-white hover:bg-secondary/30 transition-colors">
+            <button
+              onClick={() => setExpandedSections(s => ({ ...s, design: !s.design }))}
+              className="w-full flex items-center justify-between px-3 py-2.5 hover:bg-secondary/20 transition-colors"
+            >
+              <div className="flex items-center gap-2 flex-1 min-w-0">
+                <span className={`flex-shrink-0 transition-transform duration-200 ${expandedSections.design ? 'rotate-90' : ''}`}>
+                  <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                </span>
+                <div className="flex flex-col gap-0 text-left min-w-0">
+                  <div className="text-xs font-semibold text-foreground">Design Documents</div>
+                  <div className="text-xs text-muted-foreground truncate">Architecture, diagrams, mockups</div>
                 </div>
-
-                {/* Upload Section - Shows when selected */}
-                {source === 'files' && (
-                  <div className="mt-4 pt-4 border-t border-secondary/30 animate-in fade-in-50 duration-200">
-                    <FileUpload id="story-files"
-                      title="" action="Upload Files" compact={false} formats=""
-                      maxFileBytes={maxFileBytes}
-                      accept=".json,.txt,.md" icon={Files} files={uploads.story_files}
-                      onChange={(files) => onChange((current) => ({ ...current, story_files: files }))}
-                      ribbonMode={false} />
-                  </div>
-                )}
               </div>
-            </label>
-
-            {/* Option 2: Fetch from Jira */}
-            <label className="cursor-pointer block">
-              <input type="radio" name="jira-story-source" value="jira" checked={source === 'jira'} disabled={busy}
-                className="sr-only peer" onChange={() => {
-                  setSource('jira'); setJiraOpen(true); setFailure(''); setMessage('')
-                }} />
-              <div className="peer-checked:ring-2 peer-checked:ring-primary peer-checked:ring-offset-2 rounded-lg border-2 peer-checked:border-primary border-secondary hover:border-primary/50 transition-all p-4 bg-white hover:bg-secondary/20">
-                <div className="flex items-start gap-4">
-                  {/* Selection Circle */}
-                  <div className="flex-shrink-0 mt-1">
-                    <span className="inline-flex h-5 w-5 rounded-full border-2 border-secondary peer-checked:border-primary peer-checked:bg-primary items-center justify-center bg-white">
-                      {source === 'jira' && <span className="h-2 w-2 bg-white rounded-full"></span>}
-                    </span>
-                  </div>
-                  
-                  {/* Title and Description */}
-                  <div className="flex-1">
-                    <div className="flex items-center gap-2">
-                      <p className="font-semibold text-sm text-foreground">Fetch from Jira</p>
-                      <span className="inline-flex px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 text-xs font-medium">Connected</span>
-                    </div>
-                    <p className="text-xs text-muted-foreground mt-1">Connect to Jira and fetch stories by issue key (Up to 20 stories at once)</p>
-                  </div>
+            </button>
+            
+            {expandedSections.design && (
+              <div className="px-3 py-3 bg-secondary/15 border-t border-secondary space-y-2 animate-in fade-in-50 duration-200">
+                <p className="text-xs text-muted-foreground">Supported: DOCX, PDF, TXT, MD • Max 50 MB</p>
+                <p className="text-xs text-muted-foreground leading-tight">Use this section for system architecture diagrams, UI mockups, design specifications, and visual documentation.</p>
+                <div className="flex flex-wrap gap-1.5">
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-blue-100 text-blue-800">Architecture</span>
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-purple-100 text-purple-800">UI/UX</span>
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-800">Diagrams</span>
                 </div>
-
-                {/* Jira Action Section - Shows when selected */}
-                {source === 'jira' && (
-                  <div className="mt-4 pt-4 border-t border-secondary/30 space-y-3 animate-in fade-in-50 duration-200">
-                    <Button type="button" variant="default" size="lg" onClick={() => setJiraOpen(true)} disabled={busy} className="w-full gap-2 font-semibold">
-                      <Download className="h-5 w-5" aria-hidden="true" />
-                      <span>{connected ? 'Fetch Stories Now' : 'Connect to Jira Account'}</span>
-                    </Button>
-                    {!connected && <p className="text-xs text-muted-foreground">You need to authorize Jira access to proceed</p>}
-                  </div>
-                )}
+                <FileUpload id="design-files"
+                  title="" action="Upload" compact={false} formats=""
+                  maxFileBytes={maxFileBytes}
+                  accept=".docx,.pdf,.txt,.md" icon={FileText} files={uploads.design_files}
+                  onChange={(files) => onChange((current) => ({ ...current, design_files: files }))}
+                  ribbonMode={false} />
               </div>
-            </label>
-
-            {/* Smart Tips Section */}
-            <div className="mt-4 pt-4 border-t border-secondary/30 space-y-3">
-              <div className="bg-purple-50 p-3 rounded border border-purple-200">
-                <p className="text-xs font-semibold text-purple-900 mb-2">When to use each option:</p>
-                <ul className="text-xs text-purple-800 space-y-1">
-                  <li>• <strong>Upload Files:</strong> Use JSON/TXT/MD exports from Jira or external sources</li>
-                  <li>• <strong>Fetch from Jira:</strong> Real-time connection to your Jira project - best for current stories</li>
-                </ul>
-              </div>
-            </div>
+            )}
           </div>
-        )}
+
+          {/* Requirements - Compact Pop-out */}
+          <div className="border border-secondary rounded-lg bg-white hover:bg-secondary/30 transition-colors">
+            <button
+              onClick={() => setExpandedSections(s => ({ ...s, requirements: !s.requirements }))}
+              className="w-full flex items-center justify-between px-3 py-2.5 hover:bg-secondary/20 transition-colors"
+            >
+              <div className="flex items-center gap-2 flex-1 min-w-0">
+                <span className={`flex-shrink-0 transition-transform duration-200 ${expandedSections.requirements ? 'rotate-90' : ''}`}>
+                  <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                </span>
+                <div className="flex flex-col gap-0 text-left min-w-0">
+                  <div className="text-xs font-semibold text-foreground">Requirements</div>
+                  <div className="text-xs text-muted-foreground truncate">Business specs, acceptance criteria</div>
+                </div>
+              </div>
+            </button>
+            
+            {expandedSections.requirements && (
+              <div className="px-3 py-3 bg-secondary/15 border-t border-secondary space-y-2 animate-in fade-in-50 duration-200">
+                <p className="text-xs text-muted-foreground">Supported: XLSX, XLS, TXT, MD • Max 50 MB</p>
+                <p className="text-xs text-muted-foreground leading-tight">Use this section for business requirements, acceptance criteria, feature specifications, and requirement matrices.</p>
+                <div className="flex flex-wrap gap-1.5">
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-blue-100 text-blue-800">Specifications</span>
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-800">Business Rules</span>
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-teal-100 text-teal-800">Acceptance Tests</span>
+                </div>
+                <FileUpload id="requirements-files"
+                  title="" action="Upload" compact={false} formats=""
+                  maxFileBytes={maxFileBytes}
+                  accept=".xlsx,.xls,.txt,.md" icon={Sheet} files={uploads.requirements_files}
+                  onChange={(files) => onChange((current) => ({ ...current, requirements_files: files }))}
+                  ribbonMode={false} />
+              </div>
+            )}
+          </div>
+
+          {/* Jira Stories - Compact Pop-out */}
+          <div className="border border-secondary rounded-lg bg-white hover:bg-secondary/30 transition-colors">
+            <button
+              onClick={() => setExpandedSections(s => ({ ...s, jira: !s.jira }))}
+              className="w-full flex items-center justify-between px-3 py-2.5 hover:bg-secondary/20 transition-colors"
+            >
+              <div className="flex items-center gap-2 flex-1 min-w-0">
+                <span className={`flex-shrink-0 transition-transform duration-200 ${expandedSections.jira ? 'rotate-90' : ''}`}>
+                  <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                </span>
+                <div className="flex flex-col gap-0 text-left min-w-0">
+                  <div className="text-xs font-semibold text-foreground">Jira Stories</div>
+                  <div className="text-xs text-muted-foreground truncate">Import from Jira or upload locally</div>
+                </div>
+              </div>
+            </button>
+            
+            {expandedSections.jira && (
+              <div className="px-3 py-3 bg-secondary/15 border-t border-secondary space-y-3 animate-in fade-in-50 duration-200">
+                <div>
+                  <p className="text-xs font-semibold text-foreground">Select how to add stories</p>
+                  <p className="text-xs text-muted-foreground mt-1">Choose local upload for files you have, or Jira to fetch stories directly from your project</p>
+                </div>
+
+                {/* Option 1: Upload Files */}
+                <label className="cursor-pointer block">
+                  <input ref={jiraChoice} type="radio" name="jira-story-source" value="files" checked={source === 'files'} disabled={busy}
+                    className="sr-only peer" onChange={() => {
+                      setSource('files'); setFailure(''); setMessage('')
+                    }} />
+                  <div className="peer-checked:ring-1 peer-checked:ring-primary rounded border peer-checked:border-primary border-secondary hover:border-primary/50 transition-all p-2.5 bg-white hover:bg-secondary/20">
+                    <div className="flex items-start gap-2">
+                      <div className="flex-shrink-0 mt-0.5">
+                        <span className="inline-flex h-4 w-4 rounded-full border-2 border-secondary peer-checked:border-primary peer-checked:bg-primary items-center justify-center bg-white">
+                          {source === 'files' && <span className="h-1.5 w-1.5 bg-white rounded-full"></span>}
+                        </span>
+                      </div>
+                      
+                      <div className="flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <p className="font-semibold text-xs text-foreground">Upload Files</p>
+                          <span className="inline-flex px-1.5 py-0.5 rounded-full bg-blue-100 text-blue-800 text-xs font-medium">Local</span>
+                        </div>
+                        <p className="text-xs text-muted-foreground mt-0.5">JSON, TXT, or MD files • Max 50 MB</p>
+                      </div>
+                    </div>
+
+                    {source === 'files' && (
+                      <div className="mt-2 pt-2 border-t border-secondary/30 animate-in fade-in-50 duration-200">
+                        <FileUpload id="story-files"
+                          title="" action="Upload Files" compact={false} formats=""
+                          maxFileBytes={maxFileBytes}
+                          accept=".json,.txt,.md" icon={Files} files={uploads.story_files}
+                          onChange={(files) => onChange((current) => ({ ...current, story_files: files }))}
+                          ribbonMode={false} />
+                      </div>
+                    )}
+                  </div>
+                </label>
+
+                {/* Option 2: Fetch from Jira */}
+                <label className="cursor-pointer block">
+                  <input type="radio" name="jira-story-source" value="jira" checked={source === 'jira'} disabled={busy}
+                    className="sr-only peer" onChange={() => {
+                      setSource('jira'); setJiraOpen(true); setFailure(''); setMessage('')
+                    }} />
+                  <div className="peer-checked:ring-1 peer-checked:ring-primary rounded border peer-checked:border-primary border-secondary hover:border-primary/50 transition-all p-2.5 bg-white hover:bg-secondary/20">
+                    <div className="flex items-start gap-2">
+                      <div className="flex-shrink-0 mt-0.5">
+                        <span className="inline-flex h-4 w-4 rounded-full border-2 border-secondary peer-checked:border-primary peer-checked:bg-primary items-center justify-center bg-white">
+                          {source === 'jira' && <span className="h-1.5 w-1.5 bg-white rounded-full"></span>}
+                        </span>
+                      </div>
+                      
+                      <div className="flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <p className="font-semibold text-xs text-foreground">Fetch from Jira</p>
+                          <span className="inline-flex px-1.5 py-0.5 rounded-full bg-purple-100 text-purple-800 text-xs font-medium">Connected</span>
+                        </div>
+                        <p className="text-xs text-muted-foreground mt-0.5">Real-time connection • Up to 20 stories</p>
+                      </div>
+                    </div>
+
+                    {source === 'jira' && (
+                      <div className="mt-2 pt-2 border-t border-secondary/30 space-y-2 animate-in fade-in-50 duration-200">
+                        <Button type="button" variant="default" size="sm" onClick={() => setJiraOpen(true)} disabled={busy} className="w-full gap-1.5 font-semibold text-xs">
+                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>{connected ? 'Fetch Stories Now' : 'Connect to Jira Account'}</span>
+                        </Button>
+                        {!connected && <p className="text-xs text-muted-foreground">Authorize Jira access to proceed</p>}
+                      </div>
+                    )}
+                  </div>
+                </label>
+              </div>
+            )}
+          </div>
+
+        </div>
       </div>
       
       {/* Jira dialog */}
