@@ -9,10 +9,13 @@ from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from .config import Settings
-from .extraction import Extractor, JiraStoryError, jira_stories
+from .extraction import Extractor, JiraStoryError, jira_request_auth, jira_stories
 from .gateway import Gateway, GatewayError
 from .models import GenerationOptions, StoryEvidence
-from .qtest import QTestError, check_import_access, list_qtest_applications, resolve_qtest_module
+from .qtest import (
+    QTestError, check_import_access, create_qtest_module, list_qtest_applications,
+    list_qtest_modules, resolve_qtest_module,
+)
 from .qtest_logging import qtest_request
 
 
@@ -82,10 +85,25 @@ class QTestModuleLookup(BaseModel):
     reference_type: Literal["requirement", "module", "url"] = "url"
 
 
+class QTestDestination(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: int = Field(strict=True, gt=0, le=9007199254740991)
+    module_id: int | None = Field(default=None, strict=True, gt=0, le=9007199254740991)
+
+
+class QTestModuleCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    project_id: int = Field(strict=True, gt=0, le=9007199254740991)
+    name: str = Field(min_length=1, max_length=500)
+    parent_id: int | None = Field(default=None, strict=True, gt=0, le=9007199254740991)
+    confirmed: bool = Field(default=False, strict=True)
+
+
 class JiraConnection(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     email: str = Field(default="", max_length=320)
     token: SecretStr = Field(min_length=1, max_length=4096)
+    auth_method: Literal["basic", "bearer"] | None = None
 
     @field_validator("token")
     @classmethod
@@ -112,6 +130,7 @@ class ConnectionSessions:
         self.qtest: QTestConnection | None = None
         self.jira: JiraConnection | None = None
         self.revisions = {"gateway": 0, "qtest": 0, "jira": 0}
+        self.qtest_module_creation_in_progress = False
 
     def begin(self, service: str) -> int:
         with self.lock:
@@ -138,6 +157,7 @@ class ConnectionSessions:
             if self.jira is not None:
                 config = config.model_copy(update={
                     "jira_email": self.jira.email, "jira_token": self.jira.token,
+                    "jira_auth_method": self.jira.auth_method or config.jira_auth_method,
                 })
             return config
 
@@ -170,8 +190,9 @@ class ConnectionSessions:
                 "qtest_module_id": self.qtest.module_id if self.qtest else None,
                 "qtest_connection_revision": self.revisions["qtest"],
                 "jira_configured": bool(self.settings.jira_base_url),
+                "jira_base_url": self.settings.jira_base_url,
                 "jira_connected": self.jira is not None,
-                "jira_auth_method": self.settings.jira_auth_method,
+                "jira_auth_method": self.jira.auth_method if self.jira is not None else self.settings.jira_auth_method,
                 "require_connection_sessions": self.settings.require_connection_sessions,
             }
 
@@ -229,9 +250,7 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
             revision = sessions.revisions["jira"]
             if candidate is None:
                 raise HTTPException(400, "Connect Jira in Supporting evidence before fetching stories.")
-            config = sessions.settings.model_copy(update={
-                "jira_email": candidate.email, "jira_token": candidate.token,
-            })
+            config = sessions.gateway_settings()
         try:
             artifacts = jira_stories(body.issue_keys, config, Extractor(config))
             files = []
@@ -252,6 +271,80 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
             if sessions.jira is not candidate or sessions.revisions["jira"] != revision:
                 raise HTTPException(409, "Jira connection changed; fetch the stories again.")
             return evidence_response(files, response)
+
+    @router.get("/qtest/modules")
+    def qtest_modules(response: Response, project_id: int = Query(gt=0, le=9007199254740991)):
+        response.headers["Cache-Control"] = "no-store"
+        with sessions.lock:
+            candidate = sessions.qtest
+            if candidate is None or candidate.project_id != project_id:
+                raise HTTPException(400, "Connect qTest for this project before selecting a module.")
+            revision = sessions.revisions["qtest"]
+        try:
+            result = list_qtest_modules(
+                sessions.settings.qtest_base_url, project_id, candidate.token.get_secret_value(), audit=sessions.audit,
+            )
+        except QTestError as error:
+            raise HTTPException(502, str(error)) from None
+        with sessions.lock:
+            if sessions.qtest is not candidate or sessions.revisions["qtest"] != revision:
+                raise HTTPException(409, "qTest connection changed. Refresh the module list.")
+            return result
+
+    @router.post("/qtest/destination")
+    def select_qtest_destination(body: QTestDestination, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        with sessions.lock:
+            candidate = sessions.qtest
+            if candidate is None or candidate.project_id != body.project_id:
+                raise HTTPException(400, "Connect qTest for this project before selecting a module.")
+            revision = sessions.begin("qtest")
+        try:
+            result = resolve_qtest_module(
+                sessions.settings.qtest_base_url, body.project_id, candidate.token.get_secret_value(),
+                str(body.module_id), "module", audit=sessions.audit,
+            ) if body.module_id is not None else {
+                "project_id": body.project_id, "module_id": None, "module_name": "Requirements / Project root",
+            }
+        except QTestError as error:
+            raise HTTPException(400, str(error)) from None
+        with sessions.lock:
+            sessions.verified("qtest", candidate.model_copy(update={"module_id": body.module_id}), revision)
+            return {**result, "connection": sessions.status()}
+
+    @router.post("/qtest/modules", status_code=201)
+    def add_qtest_module(body: QTestModuleCreate, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        if not body.confirmed:
+            raise HTTPException(400, "Confirm creation of a module in qTest before continuing.")
+        with sessions.lock:
+            candidate = sessions.qtest
+            if candidate is None or candidate.project_id != body.project_id:
+                raise HTTPException(400, "Connect qTest for this project before creating a module.")
+            if sessions.qtest_module_creation_in_progress:
+                raise HTTPException(409, "A qTest module is already being created. Wait for its outcome.")
+            sessions.qtest_module_creation_in_progress = True
+            revision = sessions.begin("qtest")
+        try:
+            def authorize():
+                with sessions.lock:
+                    if sessions.qtest is not candidate or sessions.revisions["qtest"] != revision:
+                        raise HTTPException(409, "qTest connection changed. No module was created.")
+
+            result = create_qtest_module(
+                sessions.settings.qtest_base_url, body.project_id, candidate.token.get_secret_value(),
+                body.name, body.parent_id, audit=sessions.audit, authorize=authorize,
+            )
+            with sessions.lock:
+                if sessions.qtest is not candidate or sessions.revisions["qtest"] != revision:
+                    raise HTTPException(409, "qTest connection changed. A module may have been created; check qTest before retrying. The destination was not changed.")
+                sessions.verified("qtest", candidate.model_copy(update={"module_id": result["module_id"]}), revision)
+                return {**result, "connection": sessions.status()}
+        except QTestError as error:
+            raise HTTPException(502, str(error)) from None
+        finally:
+            with sessions.lock:
+                sessions.qtest_module_creation_in_progress = False
 
     @router.post("/qtest/resolve-module")
     def resolve_module(body: QTestModuleLookup, response: Response):
@@ -369,7 +462,8 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
             raise HTTPException(502, "qTest returned an invalid project response") from None
         if not isinstance(project, dict) or type(project.get("id")) is not int or project["id"] != body.project_id:
             raise HTTPException(502, "qTest did not confirm the selected project")
-        sessions.verified("qtest", body, revision)
+        # A previously selected module is not trusted for the managed upload flow.
+        sessions.verified("qtest", body.model_copy(update={"module_id": None}), revision)
         return sessions.status()
 
     @router.post("/jira")
@@ -377,17 +471,19 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
         revision = sessions.begin("jira")
         config = sessions.settings
         if not config.jira_base_url:
-            raise HTTPException(400, "Configure TIP_JIRA_BASE_URL on the backend first")
+            raise HTTPException(400, "Restart the backend to load the preconfigured Jira server.")
         if config.jira_api_version not in {"2", "3"}:
             raise HTTPException(400, "TIP_JIRA_API_VERSION must be 2 or 3")
-        if config.jira_auth_method == "basic" and not body.email:
-            raise HTTPException(400, "The configured Jira authentication method requires an account login name")
-        if config.jira_auth_method == "bearer" and body.email:
-            raise HTTPException(400, "The configured Jira authentication method uses a Bearer token without an account name")
-        auth = (body.email, body.token.get_secret_value()) if body.email else None
-        headers = {"Accept": "application/json"}
-        if auth is None:
-            headers["Authorization"] = f"Bearer {body.token.get_secret_value()}"
+        if body.auth_method and config.jira_auth_method not in {"auto", body.auth_method}:
+            raise HTTPException(400, "The requested Jira authentication method conflicts with the administrator configuration.")
+        config = config.model_copy(update={
+            "jira_email": body.email, "jira_token": body.token,
+            "jira_auth_method": body.auth_method or config.jira_auth_method,
+        })
+        try:
+            auth, headers = jira_request_auth(config)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
         try:
             with httpx.Client(timeout=30, follow_redirects=False, auth=auth, headers=headers) as client:
                 response = client.get(
@@ -398,9 +494,13 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
         except httpx.RequestError:
             raise HTTPException(502, "Could not reach the configured Jira server") from None
         if response.status_code != 200:
+            explanation = (
+                "Jira denied REST API access. Check this service account's token permissions and Jira access policy."
+                if response.status_code == 403
+                else "Verify the token and the configured authentication method."
+            )
             raise HTTPException(
-                502, f"Jira connection check returned HTTP {response.status_code}. "
-                "Verify the token and authentication method (email/API token or personal access token).",
+                502, f"Jira connection check returned HTTP {response.status_code}. {explanation}",
             )
         try:
             identity = response.json()
@@ -412,7 +512,7 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
             raise HTTPException(502, "Jira did not return an authenticated user")
         if identity.get("active") is False:
             raise HTTPException(403, "The Jira account is inactive. Credentials were not changed.")
-        sessions.verified("jira", body, revision)
+        sessions.verified("jira", body.model_copy(update={"auth_method": "basic" if auth is not None else "bearer"}), revision)
         return sessions.status()
 
     @router.delete("/{service}")

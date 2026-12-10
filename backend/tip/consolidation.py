@@ -1,8 +1,8 @@
 import json
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeVar
 
 from pydantic import Field, ValidationError
 
@@ -69,14 +69,51 @@ Do not return requirements, capabilities, summaries, final IDs, or approval deci
 """.strip()
 
 
-def _review_reference_errors(items: list[ReviewItem], source_count: int) -> dict[str, list[int]]:
-    counts = Counter(reference for item in items for reference in item.sources)
-    expected = set(range(source_count))
+_Reference = TypeVar("_Reference", int, str)
+
+
+def _reference_errors(references: Iterable[_Reference], expected: Iterable[_Reference]) -> dict[str, list[_Reference]]:
+    counts = Counter(references)
+    expected = set(expected)
     return {
         "missing": sorted(expected - counts.keys()),
         "duplicate": sorted(reference for reference, count in counts.items() if count > 1),
         "unknown": sorted(counts.keys() - expected),
     }
+
+
+def _review_reference_errors(items: list[ReviewItem], source_count: int) -> dict[str, list[int]]:
+    return _reference_errors((reference for item in items for reference in item.sources), range(source_count))
+
+
+def _correct_candidate_members(plan: ConsolidationPlan, payload: dict, complete: Callable,
+                               output_cap: int, *, prompt: str) -> tuple[ConsolidationPlan, int]:
+    response = plan.model_dump()
+    expected = [item["reference"] for item in payload["candidates"]]
+    for attempt in range(3):
+        try:
+            corrected = ConsolidationPlan.model_validate(response)
+            members = [
+                reference for capability in corrected.capabilities
+                for behavior in [capability, *capability.children] for reference in behavior.members
+            ]
+            members.extend(reference for item in corrected.evidenceOnly for reference in item.members)
+            errors: dict = _reference_errors(members, expected)
+            if not any(errors.values()):
+                return corrected, attempt
+        except ValidationError:
+            errors = {"schema": "Return a complete consolidation plan matching responseSchema."}
+        if attempt == 2:
+            raise ValueError(
+                "Final consolidation must account for every candidate exactly once; "
+                "the mapping remained invalid after 2 correction attempts; no report was published."
+            )
+        response = complete(prompt, {
+            **payload,
+            "previousPlan": response,
+            "candidateReferenceErrors": errors,
+        }, max_output_tokens=output_cap)
+    raise AssertionError("Candidate correction loop ended without a validated result")
 
 
 def _correct_review_items(plan: ConsolidationPlan, payload: dict, complete: Callable,
@@ -200,13 +237,9 @@ def consolidate_analysis(result: AnalysisResult, complete: Callable, *, output_c
     }
     prompt = Path(__file__).with_name("prompts").joinpath("consolidation.txt").read_text(encoding="utf-8")
     plan = ConsolidationPlan.model_validate(complete(prompt, payload, max_output_tokens=output_cap))
-    member_refs = [
-        reference for capability in plan.capabilities
-        for behavior in [capability, *capability.children] for reference in behavior.members
-    ]
-    member_refs.extend(ref for item in plan.evidenceOnly for ref in item.members)
-    if Counter(member_refs) != Counter(aliases.keys()):
-        raise ValueError("Final consolidation must account for every candidate exactly once; no report was published.")
+    plan, candidate_corrections = _correct_candidate_members(
+        plan, payload, complete, output_cap, prompt=prompt,
+    )
     plan.reviewItems, review_corrections = _correct_review_items(plan, payload, complete, output_cap)
     traces = {item.requirementId: item.model_dump() for item in result.requirementsToDesignTraceability}
     finalized = result.model_copy(deep=True)
@@ -283,6 +316,7 @@ def consolidate_analysis(result: AnalysisResult, complete: Callable, *, output_c
         "candidateMappings": audit_groups, "originalReviewSources": raw_notes,
         "reviewSources": payload["reviewSources"],
         "reviewSourceMappings": [item.model_dump() for item in plan.reviewItems],
+        "candidateCorrectionAttempts": candidate_corrections,
         "reviewCorrectionAttempts": review_corrections,
         "originalExecutiveSummary": result.executiveSummary,
         "originalBusinessSummary": result.applicationOverview.purpose,

@@ -142,18 +142,22 @@ For the edited file set, implementation notes, and recorded test results, see th
 [qTest change log](QTEST_CHANGELOG.md).
 
 Configure service URLs on the backend using `TIP_GATEWAY_URL` (the complete
-completion endpoint), `TIP_QTEST_BASE_URL`, and `TIP_JIRA_BASE_URL`. HTTPS is
+completion endpoint) and `TIP_QTEST_BASE_URL`. Jira uses the preconfigured
+enterprise server; `TIP_JIRA_BASE_URL` is an optional administrator override. HTTPS is
 required except for loopback test services. URLs must not contain credentials,
 query strings, or fragments. Never commit credentials or enter them in chat.
 
 Keep `TIP_REQUIRE_CONNECTION_SESSIONS=true` (the default). Connection forms verify
 credentials before retaining them in backend process memory. AI Gateway connects
-on the dashboard, Jira connects in supporting evidence, and qTest connects on
-the analysis results page only. The dashboard does not show qTest authentication
+on the dashboard, Jira connects in supporting evidence, and qTest connects in
+wizard Step 4 after generation. The dashboard does not show qTest authentication
 or destination controls. Status responses
 contain only connection flags, the qTest project/module IDs and connection revision, and the configured Jira
-authentication method. Password fields are cleared after submitting verification;
-tokens are not saved to browser storage, query caches, SQLite, or task metadata.
+authentication method. Verified Gateway values remain masked in volatile UI
+memory while navigating, and clear on browser reload or reported disconnection.
+They are not fetched back from the backend. Jira and qTest password fields are
+cleared after submitting verification; credentials are never saved to browser
+storage, query-cache data, SQLite, or task metadata.
 Disconnect and backend shutdown clear retained sessions. An operation already
 in flight can finish using its private settings snapshot; disconnect prevents
 new operations and invalidates unfinished connection checks.
@@ -191,24 +195,35 @@ user login system or a replacement for backend authorization.
 The interface uses the same full-width shell, page headings, underlined navigation,
 and status styling across Dashboard, Requirements, Tasks, and Metrics, in that order.
 Source Sans 3 is bundled locally; the browser does not request fonts from an external service.
-The dashboard uses large credential fields and actions, while application/scope and
-model settings share a compact two-column layout on desktop. The optional draft-memory
-project field stays visible, and wizard navigation stays accessible at the bottom.
-Jira credentials use a compact layout within the two-choice Jira stories control.
+The dashboard uses large credential fields and a clear Continue action after verification.
+Application and model settings share a compact two-column desktop layout. The
+draft-memory field is not exposed in the wizard, and the first step has no Back
+button. Source code and supporting evidence use equally sized panels and show
+active file-count, combined-size, supporting-file, and ZIP limits.
+Jira credentials and issue-key fetching open in a modal from Jira stories.
 Shared colors, spacing, and keyboard focus are defined in
 [frontend/src/styles.css](frontend/src/styles.css). Body text is 18px, standard
 labels and controls are 16px, and secondary text is at least 14px. The workflow is:
 
-1. **Application and scope**: choose the application, scope, model, and optional model overrides.
+1. **Application and model**: choose the application, scope, model, and optional model overrides.
 2. **Source and supporting evidence**: add source code and supporting files.
 	Under **Jira stories**, choose **Local upload** for JSON/TXT/MD files or
-	**Jira account** to authenticate and fetch selected issue keys. Design documents
+	**Jira account** to open the connection popup and fetch selected issue keys. Design documents
 	and existing-requirement uploads remain available in either mode. Selected and
 	fetched story files are retained when switching modes and can be cleared.
-3. **Review and generate**: check all inputs and submit the analysis.
-4. **Analysis results**: a separate `/requirements?task=...` page shows progress,
-   errors, report counts, and DOCX/JSON/XLSX/ZIP downloads. Connect qTest here,
-   select the destination, confirm report review, and choose **Upload to qTest**.
+   A default analysis prompt is already provided; optional instructions add guidance.
+3. **Review and generate**: check all inputs and confirm the warning before submitting.
+   Input steps 1-3 are locked for the submitted run and cannot be revisited.
+   A separate `/requirements?task=...` page shows progress, errors, report counts,
+   and DOCX/JSON/XLSX/ZIP downloads.
+4. **Upload to qTest (optional)**: unlocks only after generation succeeds.
+   Use the fourth progress tab or **Continue to qTest upload** to enter this
+   dedicated step, opt in, select or create a destination module, review the
+   report, and upload. Downloads do not require entering this step.
+
+**Tasks** searches saved history by readable task name, application, repository,
+or ID. The paginated table shows status, output, errors, and result/download
+actions. Summary counts cover all tasks, not just the displayed page.
 
 Jira is an evidence source; qTest is the destination for reviewed generated
 requirements. Fetching Jira evidence never writes to either service. The
@@ -222,13 +237,16 @@ Restart the backend to load new routes, then reconnect the required services.
 - qTest requires a positive numeric project ID and API token. Verification reads
 	`/api/v3/projects/{project_id}` and confirms the returned project ID. It does
 	not read field settings, upload requirements, or verify creation permissions.
-	The analysis results page includes a normal qTest form with visible
+	After opting into qTest upload, the analysis results page includes a form with
 	project ID and token fields. Verification and disconnection are grouped together;
-	a separate upload-destination section provides the URL resolver without a saved-destination display.
+	a separate upload-destination section lists existing modules and the project root.
+	**Create module** asks for a name and optional parent, then explicitly creates and
+	selects the folder using the connected account's permissions. It does not upload requirements.
+	The old URL field and resolver button are not shown.
 	Destination editing is enabled only for a verified connection. Verification clears
 	the token without hiding the form. Account and destination values come from the verified session,
 	and server URLs come from backend configuration, never customer-specific UI constants.
-	The resolved module is retained with the session. API import also
+	The selected module is retained with the session. API import also
 	permits the Requirements root as the destination.
 	After generation, review the report and choose **Upload to qTest** to
 	create requirements using the saved token and project/module. Confirm the
@@ -239,6 +257,8 @@ Restart the backend to load new routes, then reconnect the required services.
 	described below: core fields use exact observed option values; Description contains
 	only the Excel Description cell, without appended column values. Confirmed records, duplicates from
 	previous TIP imports, and partial/uncertain results are reported separately.
+	Confirmed uploaded requirements link directly to their qTest records.
+	Unsaved or in-progress connection/destination changes block review and upload.
 	There are no automatic upload retries or browser-automation calls.
 	The workbook remains available for download. Imports performed outside TIP
 	are not automatically recorded in TIP's duplicate ledger.
@@ -290,17 +310,26 @@ The supporting-evidence UI uses the existing TIP backend, not a separate Jira se
 
 | Endpoint | Request | Result |
 | --- | --- | --- |
-| `POST /api/v1/connections/jira` | `email` (account login or empty), `token` | Verifies the identity and retains credentials in process memory only. |
+| `POST /api/v1/connections/jira` | `email` (service-account login), `token`, optional `auth_method` (`bearer` or `basic`) | Verifies the identity and retains credentials and their authentication mode in process memory only. Server overrides are rejected. |
 | `POST /api/v1/connections/jira/evidence` | `issue_keys` array | Returns `files` containing a name and JSON content compatible with story uploads. |
 | `DELETE /api/v1/connections/jira` | No credentials | Clears the Jira session and invalidates in-flight fetch results. |
 | `GET /api/v1/connections` | No credentials | Returns configuration and connection flags, never tokens. |
 
-Set `TIP_JIRA_BASE_URL` in the backend environment. Select `TIP_JIRA_API_VERSION=2`
-for Jira Server/Data Center, or the appropriate `2`/`3` API for Jira Cloud. The
-existing `email` request field also accepts a service-account login name. PATs may
-be supplied raw or with a `Bearer ` prefix. Authentication mode remains controlled
-by `TIP_JIRA_AUTH_METHOD`; verification does not imply access to every issue.
-Restart the backend after changing environment settings and reconnect through the UI.
+The Jira server defaults to `https://enterprise-jira.onefiserv.net`, API v2,
+with Bearer authentication. An unset or blank legacy `TIP_JIRA_BASE_URL` uses
+this default. The popup asks only for the service-account name and token;
+the server is shown as read-only text, with no URL or deployment selector.
+Administrators can still configure another endpoint/API version through
+`TIP_JIRA_BASE_URL` and `TIP_JIRA_API_VERSION`, but requests cannot override them.
+
+The existing `email` request field accepts a service-account login name. PATs
+may be supplied raw or with a `Bearer ` prefix. Supplying a name does not
+change Bearer authentication to Basic. The UI sends an explicit `auth_method`;
+under legacy `auto` it selects Bearer, while explicit administrator Basic
+configuration remains supported. Verification and issue reads reuse the same
+mode. Verification does not imply access to every issue, and HTTP 403 does not
+trigger a fallback to Basic authentication. Restart the backend after settings
+changes and reconnect; credentials remain only in process memory.
 
 Fetch requests accept 1-20 issue keys, each at most 100 characters. Keys are
 normalized to uppercase and deduplicated. Descriptions and a configured
@@ -557,7 +586,10 @@ Every profile supplies `id`, `input_token_budget`, `output_token_reserve`,
 and documented limits; TIP does not discover or invent models or capacity.
 Input budget plus output reserve must not exceed the context limit. Optional
 `temperature_min` and `temperature_max` default to 0 and 2. Set
-`TIP_GATEWAY_TEMPERATURE` to an allowed default. Temperature is automatically
+`TIP_GATEWAY_TEMPERATURE` to an allowed shared default, or set a profile's
+`temperature_default` to a verified model-specific value within its range.
+The UI accepts decimal values (including values such as `0.375`) and displays
+the effective default. Temperature is automatically
 omitted when a profile sets `supports_temperature=false`.
 Profiles may set `output_token_parameter` to `max_tokens` (the compatibility
 default) or `max_completion_tokens`. The bundled `azure-openai-o3-mini` profile
@@ -575,8 +607,8 @@ settings are explicitly provided: `TIP_GATEWAY_MODEL`,
 `TIP_MODEL_INPUT_TOKEN_BUDGET`, `TIP_MODEL_OUTPUT_TOKEN_RESERVE`, and
 `TIP_MODEL_CONTEXT_TOKEN_LIMIT`. Set `TIP_GATEWAY_MODELS_FILE` to an empty string
 to disable the packaged catalog when no explicit profiles are configured.
-Each requirements analysis selects exactly one model in wizard Step 3, Model
-settings. Temperature and maximum output tokens are editable controls.
+Each requirements analysis selects exactly one model in wizard Step 1,
+Application and model. Temperature and maximum output tokens are editable controls.
 The wizard does not expose an Advanced settings section or a model-check button.
 Request timeout, top-p, reasoning effort, and response verbosity use configured
 backend defaults; API clients can still provide validated overrides.
@@ -604,7 +636,7 @@ are `TIP_GATEWAY_TOP_P`, `TIP_GATEWAY_REASONING_EFFORT`,
 Requests use task-local settings without changing another analysis or the
 global configuration. Parameters not enabled by the selected profile are
 omitted; explicit unavailable overrides are rejected unless the user enables
-**Manual temperature override** in Step 3. This explicit per-analysis opt-in
+**Manual temperature override** in Step 1. This explicit per-analysis opt-in
 (`allow_unverified_parameters=true`) unlocks temperature without declaring it
 supported by the gateway. API clients can also use this opt-in for top-p,
 reasoning effort, and verbosity. Entered values
@@ -614,7 +646,7 @@ apply. Enabling the switch alone does not send unverified defaults.
 Turning it off clears an unverified temperature value. Switching models
 clears the temperature/output-cap overrides and disables manual mode.
 Reset model settings clears those overrides and manual mode, restoring
-the displayed configured defaults. Step 4 reviews both the values and manual
+the displayed configured defaults. Step 3 reviews both the values and manual
 mode before submission. No successful live gateway validation is implied.
 
 Before sending, TIP checks that configured temperature, top-p, reasoning effort,
@@ -642,7 +674,7 @@ not AI gateway failures; check the failed task and backend console instead.
 
 The dashboard contains gateway credentials only; its connection check uses the
 backend default model and does not select the model for analysis. Choose the
-analysis model only in **Repository wizard > Step 3: Model settings**, alongside
+analysis model only in **Requirements wizard > Step 1: Application and model**, alongside
 temperature and maximum output tokens. The diagnostic API
 `POST /api/v1/connections/gateway/check` remains available, but is not exposed in
 the wizard. It sends one synthetic JSON request using the existing verified
@@ -750,9 +782,10 @@ optional browser/Kuzu/SQL Server test or real external account was certified.
 
 ### Recovery and Operational Notes
 
-- **Missing Jira configuration**: set `TIP_JIRA_BASE_URL` in the backend process
-	or local environment file, restart, and reconnect. If the editor protects that
-	file from assistant edits, configure it directly; do not bypass the protection.
+- **Jira setup prompt after an update**: restart the backend and refresh the
+	frontend to load the preconfigured enterprise server and two-field account/token
+	form. A remaining HTTP 403 requires checking the service account's token, REST
+	API permissions, and Jira access policy; it is not a verified connection.
 - **Review-source consolidation failure**: new analyses have up to two bounded
 	review-only correction attempts. Restart after code changes and submit a new
 	analysis. Existing failed tasks are not rewritten into successful reports.

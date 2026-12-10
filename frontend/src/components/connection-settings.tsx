@@ -1,19 +1,26 @@
-import { useRef, useState, type SyntheticEvent } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { CircleAlert, CircleCheck, FolderSearch, KeyRound, RefreshCw, Unplug } from 'lucide-react'
+import { useEffect, useRef, useState, type SyntheticEvent } from 'react'
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { CircleAlert, CircleCheck, KeyRound, RefreshCw, Unplug } from 'lucide-react'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { Label } from './ui/label'
+import { ConfirmationDialog } from './ui/dialog'
+import { ErrorNotice } from './ui/error-notice'
 import { errorMessage, requirementsApi } from '../lib/requirements-api'
+
+// Keep verified secrets in volatile memory, outside query-cache data and browser storage.
+const verifiedGatewayFields = new WeakMap<QueryClient, { consumerKey: string; signingSecret: string }>()
 
 export function ConnectionSettings({
   services = ['gateway'],
   embedded = false,
   qtestDestination = true,
+  onQtestDestinationPendingChange,
 }: {
   services?: readonly ('gateway' | 'qtest' | 'jira')[]
   embedded?: boolean
   qtestDestination?: boolean
+  onQtestDestinationPendingChange?: (pending: boolean) => void
 }) {
   const queryClient = useQueryClient()
   const status = useQuery({
@@ -23,21 +30,47 @@ export function ConnectionSettings({
   })
   const consumerKey = useRef<HTMLInputElement>(null)
   const signingSecret = useRef<HTMLInputElement>(null)
+  const previouslyConnected = useRef(false)
+  const changeGateway = useRef<HTMLButtonElement>(null)
+  const previouslyEditing = useRef(false)
   const token = useRef<HTMLInputElement>(null)
   const jiraAccount = useRef<HTMLInputElement>(null)
   const jiraToken = useRef<HTMLInputElement>(null)
   const [project, setProject] = useState<string | null>(null)
-  const [reference, setReference] = useState('')
-  const lookupInFlight = useRef(false)
   const [busy, setBusy] = useState(false)
+  const [confirmGateway, setConfirmGateway] = useState(false)
+  const [editingGateway, setEditingGateway] = useState(false)
   const [message, setMessage] = useState('')
-  const [failure, setFailure] = useState('')
+  const [failure, setFailure] = useState<{ message: string; details?: string } | null>(null)
   const statusUnavailable = status.isError || !status.data
+  const jiraAuthMethod = status.data?.jira_auth_method === 'basic' ? 'basic' : 'bearer'
+  const gatewayConnected = status.data?.gateway_connected
   const qtestConnected = !statusUnavailable && status.data?.qtest_connected === true
   const qtestProject = project ?? (status.data?.qtest_project_id ? String(status.data.qtest_project_id) : '')
   const unavailableStatus = status.isError ? 'Connection status unknown; refresh failed.' : 'Checking connection status...'
+  const pendingDestination = busy
+    || (qtestConnected && Number(qtestProject) !== status.data?.qtest_project_id)
+  useEffect(() => { onQtestDestinationPendingChange?.(pendingDestination) }, [onQtestDestinationPendingChange, pendingDestination])
+  useEffect(() => () => onQtestDestinationPendingChange?.(false), [onQtestDestinationPendingChange])
+  useEffect(() => {
+    const saved = verifiedGatewayFields.get(queryClient)
+    if (gatewayConnected === false) {
+      verifiedGatewayFields.delete(queryClient)
+      if (saved || previouslyConnected.current) {
+        if (consumerKey.current) consumerKey.current.value = ''
+        if (signingSecret.current) signingSecret.current.value = ''
+      }
+    } else if (gatewayConnected === true) {
+      if (consumerKey.current) consumerKey.current.value = saved?.consumerKey ?? ''
+      if (signingSecret.current) signingSecret.current.value = saved?.signingSecret ?? ''
+    }
+    if (editingGateway) consumerKey.current?.focus()
+    else if (previouslyEditing.current) changeGateway.current?.focus()
+    previouslyEditing.current = editingGateway
+    if (gatewayConnected !== undefined) previouslyConnected.current = gatewayConnected
+  }, [gatewayConnected, queryClient, editingGateway])
 
-  async function connect(event: SyntheticEvent, service: 'gateway' | 'qtest' | 'jira') {
+  async function connect(event: SyntheticEvent, service: 'gateway' | 'qtest' | 'jira', confirmed = false) {
     event.preventDefault()
     event.stopPropagation()
     if (busy || statusUnavailable) return
@@ -53,68 +86,44 @@ export function ConnectionSettings({
     const moduleId = status.data?.qtest_connected && status.data.qtest_project_id === projectId
       ? status.data.qtest_module_id ?? null : null
     if (service === 'qtest' && (!Number.isSafeInteger(projectId) || projectId <= 0)) {
-      setFailure('Enter the numeric qTest project ID, not the application ID.')
+      setFailure({ message: 'Enter the numeric qTest project ID, not the application ID.' })
       return
     }
-    if (service === 'gateway'
-      && !window.confirm('Verify AI Gateway access? This sends a small model request and may incur a charge.')) return
+    if (service === 'gateway' && !confirmed) {
+      setConfirmGateway(true)
+      return
+    }
     setBusy(true)
-    setFailure('')
+    setFailure(null)
     setMessage('')
-    if (service === 'gateway') {
-      if (consumerKey.current) consumerKey.current.value = ''
-      if (signingSecret.current) signingSecret.current.value = ''
-    } else if (service === 'qtest' && token.current) token.current.value = ''
+    if (service === 'qtest' && token.current) token.current.value = ''
     else if (service === 'jira' && jiraToken.current) jiraToken.current.value = ''
     try {
       const data = service === 'gateway'
         ? await requirementsApi.connectGateway(key, secret)
         : service === 'qtest'
           ? await requirementsApi.connectQtest(projectId, qtestToken, moduleId)
-          : await requirementsApi.connectJira(account, jiraSecret)
-          await queryClient.cancelQueries({ queryKey: ['connections'] })
+          : await requirementsApi.connectJira(account, jiraSecret, jiraAuthMethod)
+      await queryClient.cancelQueries({ queryKey: ['connections'] })
+      if (service === 'gateway' && data.gateway_connected) {
+        verifiedGatewayFields.set(queryClient, { consumerKey: key, signingSecret: secret })
+      }
       queryClient.setQueryData(['connections'], data)
       await queryClient.invalidateQueries({ queryKey: ['requirements-configuration'] })
       await queryClient.invalidateQueries({ queryKey: ['health'] })
-      setMessage(`${service === 'gateway' ? 'AI Gateway' : service === 'qtest' ? 'qTest' : 'Jira'} connection verified.`)
+      setMessage(service === 'qtest' || service === 'gateway' ? '' : 'Jira connection verified.')
+      if (service === 'gateway' && data.gateway_connected) setEditingGateway(false)
     } catch (error: unknown) {
-      setFailure(errorMessage(error))
+      if (service === 'gateway') {
+        const saved = verifiedGatewayFields.get(queryClient)
+        if (consumerKey.current) consumerKey.current.value = saved?.consumerKey ?? ''
+        if (signingSecret.current) signingSecret.current.value = saved?.signingSecret ?? ''
+      }
+      setFailure({
+        message: 'The connection could not be verified. Check your credentials and project access, then try again.',
+        details: errorMessage(error),
+      })
     } finally {
-      setBusy(false)
-    }
-  }
-
-  async function resolveModule() {
-    if (busy || lookupInFlight.current || statusUnavailable || !status.data?.qtest_connected || !reference.trim()) return
-    const projectId = qtestProject.trim() ? Number(qtestProject) : status.data.qtest_project_id
-    if (!projectId || !Number.isSafeInteger(projectId) || projectId !== status.data.qtest_project_id) {
-      setFailure('Connect qTest for the selected project before resolving a module.')
-      return
-    }
-    try {
-      const url = new URL(reference.trim())
-      if (!['https:', 'http:'].includes(url.protocol)) throw new Error('Invalid URL protocol')
-    } catch {
-      setFailure('Paste a full qTest URL, not a requirement or module ID.')
-      return
-    }
-    lookupInFlight.current = true
-    setBusy(true)
-    setFailure('')
-    setMessage('')
-    try {
-      const result = await requirementsApi.resolveQtestModule(projectId, reference.trim())
-      await queryClient.cancelQueries({ queryKey: ['connections'] })
-      queryClient.setQueryData(['connections'], result.connection)
-      setProject(String(result.project_id))
-      await queryClient.invalidateQueries({ queryKey: ['requirements-configuration'] })
-      await queryClient.invalidateQueries({ queryKey: ['health'] })
-      setMessage('qTest destination updated.')
-    } catch (error: unknown) {
-      setFailure(errorMessage(error))
-      await queryClient.invalidateQueries({ queryKey: ['connections'] })
-    } finally {
-      lookupInFlight.current = false
       setBusy(false)
     }
   }
@@ -122,7 +131,7 @@ export function ConnectionSettings({
   async function disconnect(service: 'gateway' | 'qtest' | 'jira') {
     if (busy || statusUnavailable) return
     setBusy(true)
-    setFailure('')
+    setFailure(null)
     setMessage('')
     try {
       const data = await requirementsApi.disconnect(service)
@@ -132,7 +141,10 @@ export function ConnectionSettings({
       await queryClient.invalidateQueries({ queryKey: ['health'] })
       setMessage('Session credentials cleared. Already-running operations may finish.')
     } catch (error: unknown) {
-      setFailure(errorMessage(error))
+      setFailure({
+        message: 'Disconnection could not be confirmed. Refresh the connection status before trying again.',
+        details: errorMessage(error),
+      })
     } finally {
       setBusy(false)
     }
@@ -141,54 +153,66 @@ export function ConnectionSettings({
   const ConnectionForm = embedded ? 'fieldset' : 'form'
 
   return <section aria-label={embedded ? undefined : 'Workspace connections'}
-    className={embedded ? 'space-y-4' : 'space-y-7 py-2'}>
-    {!embedded && <header className="flex flex-wrap items-start justify-between gap-5">
+    className={embedded ? 'space-y-4' : 'space-y-5 py-2'}>
+    {!embedded && <header className="space-y-2">
       <div className="flex items-center gap-3">
         <KeyRound className="h-7 w-7 shrink-0 text-primary" aria-hidden="true" />
-        <h3 className="text-2xl font-semibold">AI Gateway connection</h3>
+        <h3 className="text-xl font-semibold">AI Gateway connection</h3>
       </div>
-      <p className="max-w-xl text-base text-muted-foreground">
-        Session-only credentials, cleared on disconnect or restart.
-        Never saved in browser storage.
+      <p className="max-w-3xl text-sm text-muted-foreground">
+        {gatewayConnected && !editingGateway && !statusUnavailable
+          ? 'Your session is ready. Change the connection only if you need to use different credentials.'
+          : 'Connect with your App consumer key and secret. Credentials stay masked during navigation and are never saved in browser storage.'}
       </p>
     </header>}
     <div className="min-w-0 space-y-4">
-      {status.isError && <p role="alert">Cannot refresh backend connection status. Check that the frontend and backend are running. {errorMessage(status.error)}</p>}
+      {status.isError && <ErrorNotice title="Connection status unavailable" details={errorMessage(status.error)}>
+        <p>Make sure the backend is running, then retry the connection status. Your credentials will not be resent.</p>
+      </ErrorNotice>}
       {status.isError && <Button type="button" variant="outline"
         disabled={busy || status.isFetching}
         onClick={() => { void status.refetch() }}>
         <RefreshCw className="mr-2 h-4 w-4" aria-hidden="true" />Retry connection status
       </Button>}
       <div className={services.length > 1 ? 'grid gap-6 xl:grid-cols-3' : 'space-y-4'}>
-        {services.includes('gateway') && <ConnectionForm aria-label="AI Gateway connection" className="min-w-0 space-y-6" onSubmit={(event) => void connect(event, 'gateway')}
+        {services.includes('gateway') && <ConnectionForm aria-label="AI Gateway connection" className="min-w-0 space-y-5" onSubmit={(event) => void connect(event, 'gateway')}
           onKeyDown={(event) => { if (embedded && event.key === 'Enter' && event.target instanceof HTMLInputElement) void connect(event, 'gateway') }}>
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-4">
+          {(embedded || services.length > 1 || statusUnavailable || !gatewayConnected) && <div className="flex flex-wrap items-center justify-between gap-3">
             {(embedded || services.length > 1) && <h3 className="font-semibold">AI Gateway</h3>}
-            <p className={`flex flex-wrap items-center gap-2 text-base ${!statusUnavailable && status.data?.gateway_connected ? 'text-emerald-700' : 'text-muted-foreground'}`} role="status">
-              {!statusUnavailable && status.data?.gateway_connected && <CircleCheck className="h-5 w-5 shrink-0" aria-hidden="true" />}
-              {statusUnavailable ? unavailableStatus : status.data?.gateway_connected ? 'Verified connection'
+            {(statusUnavailable || !status.data?.gateway_connected) && <p className="text-base text-muted-foreground" role="status">
+              {statusUnavailable ? unavailableStatus
                 : status.data?.gateway_configured ? 'Backend endpoint configured; session not verified'
                   : 'Ask your administrator to configure TIP_GATEWAY_URL.'}
-            </p>
-            <span className="rounded-full bg-secondary px-2.5 py-1 text-xs font-medium text-primary">Required</span>
-          </div>
-          <div className="credential-grid py-2">
+            </p>}
+            {!gatewayConnected && <span className="rounded-full bg-secondary px-2.5 py-1 text-xs font-medium text-primary">Required</span>}
+          </div>}
+          {gatewayConnected && !editingGateway && !statusUnavailable && <p role="status" className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-sm font-medium text-emerald-800">
+            <CircleCheck className="h-5 w-5 shrink-0" aria-hidden="true" />AI Gateway connected for this session
+          </p>}
+          <div className="credential-grid" hidden={Boolean(gatewayConnected) && !editingGateway}>
             <div className="field-group">
-              <Label htmlFor="gateway-key" className="text-base">App consumer key</Label>
-              <Input ref={consumerKey} id="gateway-key" className="min-h-13 text-base" type="password" autoComplete="off" required maxLength={4096} />
+              <Label htmlFor="gateway-key">App consumer key</Label>
+              <Input ref={consumerKey} id="gateway-key" className="min-h-12" type="password" autoComplete="off"
+                disabled={busy || statusUnavailable} required maxLength={4096} />
             </div>
             <div className="field-group">
-              <Label htmlFor="gateway-secret" className="text-base">AppConsumerSecret</Label>
-              <Input ref={signingSecret} id="gateway-secret" className="min-h-13 text-base" type="password" autoComplete="off" required maxLength={4096} />
+              <Label htmlFor="gateway-secret">AppConsumerSecret</Label>
+              <Input ref={signingSecret} id="gateway-secret" className="min-h-12" type="password" autoComplete="off"
+                disabled={busy || statusUnavailable} required maxLength={4096} />
             </div>
           </div>
-          <div className="flex flex-wrap gap-4">
-            <Button type={embedded ? 'button' : 'submit'} onClick={embedded ? (event) => void connect(event, 'gateway') : undefined}
-              className="min-h-12 px-6 text-base" disabled={busy || statusUnavailable || !status.data?.gateway_configured}>
+          <div className="flex flex-wrap gap-3">
+            {(!gatewayConnected || editingGateway) && <Button type={embedded ? 'button' : 'submit'}
+              variant={gatewayConnected ? 'outline' : 'default'} onClick={embedded ? (event) => void connect(event, 'gateway') : undefined}
+              className="min-h-12 px-5" disabled={busy || statusUnavailable || !status.data?.gateway_configured}>
               <KeyRound className="mr-2 h-5 w-5" aria-hidden="true" />Verify and connect
-            </Button>
+            </Button>}
+            {gatewayConnected && (editingGateway
+              ? <Button type="button" variant="ghost" disabled={busy} onClick={() => { setEditingGateway(false); setFailure(null) }}>Cancel changes</Button>
+              : <Button ref={changeGateway} type="button" variant="outline" disabled={busy || statusUnavailable}
+                onClick={() => { setEditingGateway(true); setFailure(null); setMessage('') }}>Change connection</Button>)}
             {status.data?.gateway_connected && <Button type="button" variant="outline" disabled={busy || statusUnavailable}
-              className="min-h-12 px-6 text-base" onClick={() => void disconnect('gateway')}>
+              className="min-h-12 px-5" onClick={() => void disconnect('gateway')}>
               <Unplug className="mr-2 h-5 w-5" aria-hidden="true" />Disconnect AI Gateway
             </Button>}
           </div>
@@ -214,7 +238,9 @@ export function ConnectionSettings({
               </div>
               <div className="space-y-2">
                 <Label htmlFor="qtest-token">qTest API token</Label>
-                <Input ref={token} id="qtest-token" type="password" autoComplete="off" required maxLength={4096} disabled={busy || statusUnavailable} />
+                <Input ref={token} id="qtest-token" type="password" autoComplete="off" required maxLength={4096}
+                  aria-describedby="qtest-token-help" disabled={busy || statusUnavailable} />
+                <p id="qtest-token-help" className="text-xs text-muted-foreground">The token field clears after verification; your connection stays active.</p>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-3">
@@ -228,24 +254,11 @@ export function ConnectionSettings({
               </Button>}
             </div>
           </div>
-          {qtestDestination && <section aria-label="qTest upload destination" className="space-y-3 border-t pt-5">
-            <div className="space-y-2">
-              <Label htmlFor="qtest-reference">qTest URL</Label>
-              <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
-                <Input id="qtest-reference" type="url" value={reference} maxLength={2048} disabled={busy || statusUnavailable || !qtestConnected}
-                  aria-describedby="qtest-save-reminder"
-                  onChange={(event) => setReference(event.target.value)}
-                  onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void resolveModule() } }} />
-                <Button type="button" variant="outline" disabled={busy || statusUnavailable || !qtestConnected || !reference.trim()}
-                  aria-describedby="qtest-save-reminder" onClick={() => void resolveModule()}>
-                  <FolderSearch className="mr-2 h-4 w-4 shrink-0" aria-hidden="true" />Resolve and save module
-                </Button>
-              </div>
-            </div>
-            <p id="qtest-save-reminder" className="text-xs text-muted-foreground">
-              {qtestConnected ? 'Saving a destination does not upload requirements.' : 'Connect qTest to choose a destination.'}
+          {qtestDestination && qtestConnected && (
+            <p className="text-xs text-muted-foreground">
+              Each new report creates a root-level qTest folder named after its Target application. Retries reuse the report&apos;s original folder.
             </p>
-          </section>}
+          )}
         </ConnectionForm>}
         {services.includes('jira') && <ConnectionForm aria-label="Jira connection" className="min-w-0 space-y-4" onSubmit={(event) => void connect(event, 'jira')}
           onKeyDown={(event) => { if (embedded && event.key === 'Enter' && event.target instanceof HTMLInputElement) void connect(event, 'jira') }}>
@@ -258,39 +271,49 @@ export function ConnectionSettings({
             {!statusUnavailable && status.data?.jira_connected && <CircleCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />}
             <span>{statusUnavailable ? unavailableStatus : status.data?.jira_connected ? 'Verified connection'
               : status.data?.jira_configured ? 'Ready to connect'
-                : 'Jira server not configured. Set TIP_JIRA_BASE_URL.'}</span>
+                : 'Restart the backend to load the preconfigured Jira server.'}</span>
           </p>
+          {status.data?.jira_base_url && <p className="break-all text-xs text-muted-foreground">
+            Jira server: {status.data.jira_base_url}
+          </p>}
           <div className="credential-grid">
-            {status.data?.jira_auth_method !== 'bearer' && <div className="field-group">
+            <div className="field-group">
               <Label htmlFor="jira-account">Jira service-account name</Label>
               <Input ref={jiraAccount} id="jira-account" type="text" autoComplete="off" maxLength={320}
-                required={status.data?.jira_auth_method === 'basic'} aria-describedby="jira-auth-help"
-                disabled={busy || statusUnavailable || !status.data?.jira_configured} />
-            </div>}
+                required aria-describedby="jira-auth-help"
+                disabled={busy || statusUnavailable} />
+            </div>
             <div className="field-group">
-              <Label htmlFor="jira-token">Jira API token or personal access token</Label>
+              <Label htmlFor="jira-token">{jiraAuthMethod === 'basic' ? 'Jira API token' : 'Jira bearer token'}</Label>
               <Input ref={jiraToken} id="jira-token" type="password" autoComplete="off" required maxLength={4096}
-                disabled={busy || statusUnavailable || !status.data?.jira_configured} />
+                disabled={busy || statusUnavailable} />
             </div>
           </div>
           <div className="flex flex-wrap gap-2">
             <Button type={embedded ? 'button' : 'submit'} onClick={embedded ? (event) => void connect(event, 'jira') : undefined}
-              disabled={busy || statusUnavailable || !status.data?.jira_configured}>
+              disabled={busy || statusUnavailable}>
               <KeyRound className="mr-2 h-4 w-4" aria-hidden="true" />Verify and connect
             </Button>
             {status.data?.jira_connected && <Button type="button" variant="outline" disabled={busy || statusUnavailable}
               onClick={() => void disconnect('jira')}><Unplug className="mr-2 h-4 w-4" aria-hidden="true" />Disconnect Jira</Button>}
           </div>
           <p id="jira-auth-help" className="text-xs text-muted-foreground">
-            {status.data?.jira_auth_method === 'basic' ? 'Service-account username/token authentication is configured.'
-              : status.data?.jira_auth_method === 'bearer' ? 'Bearer/PAT authentication is configured.'
-                : 'Account name is optional for Bearer/PAT authentication.'}
+            {jiraAuthMethod === 'basic' ? 'Service-account username/token authentication is configured.'
+              : 'The Bearer token authenticates your service account. Credentials stay in memory for this session.'}
           </p>
         </ConnectionForm>}
       </div>
       {busy && <p role="status" className="text-sm text-muted-foreground">Checking connection...</p>}
       {message && <p role="status" className="break-words text-sm text-emerald-700">{message}</p>}
-      {failure && <p role="alert" className="break-words text-sm text-red-700">{failure}</p>}
+      {failure && <ErrorNotice title="Connection action failed" details={failure.details}><p>{failure.message}</p></ErrorNotice>}
     </div>
+    <ConfirmationDialog
+      open={confirmGateway}
+      onOpenChange={setConfirmGateway}
+      title="Verify AI Gateway access?"
+      description="This sends a small model request and may incur a charge."
+      confirmLabel="Verify and connect"
+      onConfirm={(event) => { void connect(event, 'gateway', true) }}
+    />
   </section>
 }

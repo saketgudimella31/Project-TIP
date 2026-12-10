@@ -16,6 +16,9 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
 
 export function RootLayout() {
   const isDashboard = useMatches({ select: (matches) => matches.some((match) => match.routeId === '/') })
+  const isRequirements = useMatches({
+    select: (matches) => matches.some((match) => match.routeId === '/repositories' || match.routeId === '/requirements'),
+  })
   const connections = useQuery({
     queryKey: ['connections'],
     queryFn: requirementsApi.connections,
@@ -44,6 +47,7 @@ export function RootLayout() {
               </button>
             ) : (
               <Link key={to} to={to} activeOptions={{ exact: to === '/' }}
+                inactiveProps={to === '/repositories' && isRequirements ? { 'aria-current': 'page' } : undefined}
                 className="inline-flex min-h-11 items-center gap-2 border-b-2 border-transparent px-2 py-2 text-muted-foreground transition-colors hover:border-input hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:font-semibold aria-[current=page]:text-primary">
                 <Icon className="h-4 w-4" aria-hidden="true" />{label}
               </Link>

@@ -253,6 +253,126 @@ def test_resolve_module_saves_verified_destination_without_upstream_writes(tmp_p
                 assert requests == []
 
 
+def test_module_catalog_and_explicit_destination_selection(tmp_path, monkeypatch):
+    from tip.connections import QTestConnection
+
+    app = create_app(configured(tmp_path))
+    sessions = app.state.connections
+    sessions.verified("qtest", QTestConnection(project_id=71, token=SecretStr("synthetic-token")), sessions.begin("qtest"))
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        assert request.method == "GET"
+        if request.url.path.endswith("/modules"):
+            assert request.url.params["expand"] == "descendants"
+            return httpx.Response(200, json=[
+                {"id": 12, "name": "Payments", "parent_id": 0, "children": [
+                    {"id": 69, "name": "Rules", "parent_id": 12},
+                ]},
+            ])
+        assert request.url.path.endswith("/modules/69")
+        return httpx.Response(200, json={"id": 69, "name": "Rules", "parent_id": 12})
+
+    mock_http(monkeypatch, handle)
+    with TestClient(app) as client:
+        catalog = client.get("/api/v1/connections/qtest/modules", params={"project_id": 71})
+        assert catalog.status_code == 200
+        assert catalog.headers["cache-control"] == "no-store"
+        assert [module["path"] for module in catalog.json()["modules"]] == ["Payments", "Payments / Rules"]
+        assert sessions.qtest.module_id is None
+        selected = client.post("/api/v1/connections/qtest/destination", json={"project_id": 71, "module_id": 69})
+        assert selected.status_code == 200
+        assert selected.json()["connection"]["qtest_module_id"] == 69
+        root = client.post("/api/v1/connections/qtest/destination", json={"project_id": 71, "module_id": None})
+        assert root.status_code == 200 and root.json()["connection"]["qtest_module_id"] is None
+        assert len(requests) == 2
+        assert client.get("/api/v1/connections/qtest/modules", params={"project_id": 72}).status_code == 400
+        assert len(requests) == 2
+
+
+@pytest.mark.parametrize("outcome", ["denied", "invalid", "disconnected"])
+def test_module_catalog_rejects_errors_and_stale_sessions(tmp_path, monkeypatch, outcome):
+    from tip.connections import QTestConnection
+
+    app = create_app(configured(tmp_path))
+    sessions = app.state.connections
+    sessions.verified("qtest", QTestConnection(project_id=71, token=SecretStr("synthetic-token")), sessions.begin("qtest"))
+
+    def handle(request):
+        if outcome == "denied":
+            return httpx.Response(403, text="private-upstream-body")
+        if outcome == "disconnected":
+            sessions.clear()
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, json=[{"id": 12, "name": "Payments", "children": [
+            {"id": 12, "name": "Duplicate"},
+        ]}])
+
+    mock_http(monkeypatch, handle)
+    with TestClient(app) as client:
+        response = client.get("/api/v1/connections/qtest/modules", params={"project_id": 71})
+    assert response.status_code == (409 if outcome == "disconnected" else 502)
+    assert "synthetic-token" not in response.text and "private-upstream-body" not in response.text
+
+
+@pytest.mark.parametrize("parent_id", [None, 12])
+@pytest.mark.parametrize("outcome", ["success", "denied", "unconfirmed", "disconnect", "timeout", "invalid-response"])
+def test_create_module_requires_confirmation_and_never_uploads_requirements(tmp_path, monkeypatch, parent_id, outcome):
+    from tip.connections import QTestConnection
+
+    app = create_app(configured(tmp_path))
+    sessions = app.state.connections
+    sessions.verified("qtest", QTestConnection(project_id=71, module_id=7, token=SecretStr("synthetic-token")), sessions.begin("qtest"))
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        assert request.headers["Authorization"] == "Bearer synthetic-token"
+        if request.method == "GET":
+            if request.url.path == "/api/v3/projects/71/modules/69":
+                return httpx.Response(200, json={"id": 69, "name": "New requirements", "parent_id": parent_id or 0})
+            assert request.url.path == "/api/v3/projects/71/modules/12"
+            return httpx.Response(200, json={"id": 12, "name": "Parent"})
+        assert request.method == "POST" and request.url.path == "/api/v3/projects/71/modules"
+        assert json.loads(request.content) == {"name": "New requirements"}
+        assert dict(request.url.params) == ({"parentId": "12"} if parent_id else {})
+        if outcome == "denied":
+            return httpx.Response(403, text="private-upstream-body")
+        if outcome == "timeout":
+            raise httpx.ReadTimeout("Timed out", request=request)
+        if outcome == "invalid-response":
+            return httpx.Response(201, json={"id": "not-a-numeric-id", "name": "New requirements"})
+        if outcome == "disconnect":
+            sessions.clear()
+        return httpx.Response(201, json={"id": 69, "name": "New requirements", "parent_id": parent_id or 0})
+
+    mock_http(monkeypatch, handle)
+    with TestClient(app) as client:
+        response = client.post("/api/v1/connections/qtest/modules", json={
+            "project_id": 71, "name": " New requirements ", "parent_id": parent_id,
+            "confirmed": outcome != "unconfirmed",
+        })
+        saved_destination = sessions.qtest.module_id if sessions.qtest is not None else None
+    assert "synthetic-token" not in response.text and "private-upstream-body" not in response.text
+    assert not sessions.qtest_module_creation_in_progress
+    if outcome == "success":
+        assert response.status_code == 201
+        assert response.json()["connection"]["qtest_module_id"] == 69
+        assert response.headers["cache-control"] == "no-store"
+    elif outcome == "unconfirmed":
+        assert response.status_code == 400 and requests == []
+        assert saved_destination == 7
+    elif outcome == "disconnect":
+        assert response.status_code == 409 and sessions.qtest is None
+        assert "may have been created" in response.text
+    else:
+        assert response.status_code == 502 and saved_destination == 7
+        assert "HTTP 403" in response.text if outcome == "denied" else "check qtest before retrying" in response.text.lower()
+    if outcome != "unconfirmed":
+        assert sum(request.method == "POST" for request in requests) == 1
+
+
 def test_model_check_uses_existing_session_and_exact_settings(tmp_path, monkeypatch):
     config = configured(tmp_path, gateway_models=[ModelProfile(
         id="selected", request_model="wire-model", input_token_budget=64000,
@@ -434,7 +554,9 @@ def test_qtest_session_is_project_bound_and_never_returned(tmp_path, monkeypatch
         assert "private-token" not in response.text
         assert calls[0].headers["Authorization"] == "Bearer private-token"
         seen = []
-        monkeypatch.setattr("tip.app.upload_requirements", lambda *args, audit=None: seen.append(args) or {"success": True})
+        monkeypatch.setattr("tip.app.upload_requirements", lambda *args, audit=None: seen.append(args) or {
+            "success": True, "message": "No requirements to upload.", "created": [], "already_uploaded": [],
+        })
         path = f"/api/v1/tasks/{task['task_id']}/qtest-upload"
         assert client.post(path, json={"project_id": 233, "confirmed": True}).status_code == 400
         assert client.post(path, json={"project_id": 232, "confirmed": True}).status_code == 200
@@ -559,7 +681,7 @@ def test_qtest_project_check_handles_transport_and_invalid_responses(tmp_path, m
     ("svc_tip", "jira-secret", "Basic c3ZjX3RpcDpqaXJhLXNlY3JldA=="),
 ])
 def test_jira_identity_and_story_credentials(tmp_path, monkeypatch, email, token, expected, api_version):
-    app = create_app(configured(tmp_path, jira_api_version=api_version))
+    app = create_app(configured(tmp_path, jira_api_version=api_version, jira_auth_method="auto"))
     requests = []
 
     def handler(request):
@@ -620,6 +742,111 @@ def test_jira_evidence_fetch_reuses_session_and_validates_uploads(tmp_path, monk
         assert "customfield_12345" in requests[1].url.params["fields"]
         assert all(request.method == "GET" for request in requests)
         assert all(request.headers["Authorization"] == "Bearer private-token" for request in requests)
+
+
+@pytest.mark.parametrize("legacy_url", [None, "", "   "])
+def test_preconfigured_jira_connects_and_fetches_with_account_and_bearer_token(tmp_path, monkeypatch, legacy_url):
+    for name in ("TIP_JIRA_BASE_URL", "TIP_JIRA_API_VERSION", "TIP_JIRA_AUTH_METHOD"):
+        monkeypatch.delenv(name, raising=False)
+    if legacy_url is not None:
+        monkeypatch.setenv("TIP_JIRA_BASE_URL", legacy_url)
+    config = Settings(_env_file=None, data_dir=tmp_path)
+    app = create_app(config)
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        assert request.url.host == "enterprise-jira.onefiserv.net"
+        if request.url.path.endswith("/myself"):
+            return httpx.Response(200, json={"name": "svc_tip"})
+        return httpx.Response(200, json={"key": "TIP-123", "fields": {"summary": "Display order status"}})
+
+    with TestClient(app) as client:
+        mock_http(monkeypatch, handler)
+        status = client.get("/api/v1/connections").json()
+        assert status["jira_configured"]
+        assert status["jira_base_url"] == "https://enterprise-jira.onefiserv.net"
+        assert status["jira_auth_method"] == "bearer"
+        response = client.post("/api/v1/connections/jira", json={
+            "email": "svc_tip", "token": "private-pat", "auth_method": "bearer",
+        })
+        assert response.status_code == 200, response.text
+        assert response.json()["jira_configured"] and response.json()["jira_connected"]
+        assert client.get("/api/v1/configuration").json()["jira_configured"]
+        assert "private-pat" not in response.text
+        evidence = client.post("/api/v1/connections/jira/evidence", json={"issue_keys": ["TIP-123"]})
+        assert evidence.status_code == 200, evidence.text
+        assert "Display order status" in evidence.json()["files"][0]["content"]
+        assert [request.url.path for request in requests] == [
+            "/rest/api/2/myself", "/rest/api/2/issue/TIP-123",
+        ]
+        assert all(request.method == "GET" for request in requests)
+        assert all(request.headers["Authorization"] == "Bearer private-pat" for request in requests)
+        client.delete("/api/v1/connections/jira")
+        status = client.get("/api/v1/connections").json()
+        assert not status["jira_connected"] and status["jira_configured"]
+        assert app.state.connections.gateway_settings().jira_token.get_secret_value() == ""
+
+
+def test_explicit_jira_bearer_does_not_become_basic_when_an_account_name_is_supplied(tmp_path, monkeypatch):
+    app = create_app(configured(tmp_path, jira_auth_method="auto"))
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        assert request.headers["Authorization"] == "Bearer private-pat"
+        return httpx.Response(200, json={"name": "svc_tip"} if request.url.path.endswith("/myself")
+                              else {"key": "TIP-123", "fields": {"summary": "Display order status"}})
+
+    with TestClient(app) as client:
+        mock_http(monkeypatch, handler)
+        response = client.post("/api/v1/connections/jira", json={
+            "email": "svc_tip", "token": "Bearer private-pat", "auth_method": "bearer",
+        })
+        assert response.status_code == 200, response.text
+        config = app.state.connections.gateway_settings()
+        assert config.jira_email == "svc_tip" and config.jira_auth_method == "bearer"
+        assert len(jira_stories(["TIP-123"], config, Extractor(config))) == 1
+        assert client.post("/api/v1/connections/jira/evidence", json={"issue_keys": ["TIP-123"]}).status_code == 200
+        assert len(requests) == 3
+
+
+@pytest.mark.parametrize("override", [
+    {"base_url": "https://other.example"},
+    {"api_version": "2"},
+])
+def test_jira_form_cannot_override_the_preconfigured_server(tmp_path, monkeypatch, override):
+    app = create_app(configured(tmp_path, jira_api_version="3"))
+    with TestClient(app) as client:
+        mock_http(monkeypatch, lambda request: pytest.fail("A rejected override must not send credentials"))
+        response = client.post("/api/v1/connections/jira", json={"token": "private-pat", **override})
+        assert response.status_code == 422
+        assert app.state.connections.jira is None
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 302])
+def test_jira_form_does_not_verify_denied_access_or_retry_with_basic(tmp_path, monkeypatch, status_code):
+    app = create_app(configured(tmp_path))
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(status_code, headers={"Location": "https://other.example"}, text="private-pat")
+
+    with TestClient(app) as client:
+        mock_http(monkeypatch, handler)
+        response = client.post("/api/v1/connections/jira", json={
+            "email": "svc_tip", "token": "private-pat", "auth_method": "bearer",
+        })
+        assert response.status_code == 502
+        assert f"HTTP {status_code}" in response.json()["detail"]
+        if status_code == 403:
+            assert "REST API access" in response.json()["detail"]
+        assert "private-pat" not in response.text
+        assert len(requests) == 1
+        assert requests[0].headers["Authorization"] == "Bearer private-pat"
+        assert app.state.connections.jira is None
+        assert not client.get("/api/v1/connections").json()["jira_connected"]
 
 
 def test_jira_evidence_requires_a_verified_session(tmp_path, monkeypatch):
@@ -811,6 +1038,28 @@ def test_model_endpoint_reports_effective_defaults_without_credentials(tmp_path)
             "max_output_tokens": 50, "request_timeout_seconds": 240,
         }
         assert basic["defaults"] == {"max_output_tokens": 20, "request_timeout_seconds": 240}
+
+
+@pytest.mark.parametrize("global_default", [None, 0.1])
+def test_per_model_temperature_defaults_survive_session_model_changes(tmp_path, global_default):
+    profiles = [
+        ModelProfile(id="specific", input_token_budget=100, output_token_reserve=50, context_token_limit=150,
+                     temperature_default=0.375),
+        ModelProfile(id="global", input_token_budget=100, output_token_reserve=50, context_token_limit=150),
+        ModelProfile(id="unsupported", input_token_budget=100, output_token_reserve=50, context_token_limit=150,
+                     supports_temperature=False),
+    ]
+    config = configured(tmp_path, gateway_models=profiles, gateway_temperature=global_default)
+    selected = config.for_analysis("specific", 0.75)
+    assert selected.for_analysis("specific", None).gateway_temperature == 0.375
+    assert selected.for_analysis("global", None).gateway_temperature == global_default
+    assert selected.for_analysis("unsupported", None).gateway_temperature is None
+    assert selected.for_analysis("unsupported", None).for_analysis("global", None).gateway_temperature == global_default
+    with TestClient(create_app(config)) as client:
+        models = client.get("/api/v1/models").json()["models"]
+    assert models[0]["defaults"]["temperature"] == 0.375
+    assert "temperature" not in models[2]["defaults"]
+    assert config.gateway_temperature == global_default
 
 
 def test_manual_model_overrides_require_opt_in_and_remain_bounded(tmp_path, monkeypatch):
@@ -1018,7 +1267,7 @@ def test_unreachable_connections_never_verify_or_echo_request(tmp_path, monkeypa
         assert not app.state.connections.status()[f"{service}_connected"]
 
 
-@pytest.mark.parametrize("method,email", [("basic", "user@example.com"), ("bearer", "")])
+@pytest.mark.parametrize("method,email", [("basic", "user@example.com"), ("bearer", ""), ("bearer", "svc_tip")])
 def test_configured_jira_auth_is_used_for_actual_issue_import(tmp_path, monkeypatch, method, email):
     app = create_app(configured(tmp_path, jira_auth_method=method))
     seen = []
@@ -1033,8 +1282,9 @@ def test_configured_jira_auth_is_used_for_actual_issue_import(tmp_path, monkeypa
         stories = jira_stories(["TIP-123"], config, Extractor(config))
         assert len(stories) == 1 and stories[0].externalId == "TIP-123"
         assert seen[0].headers["Authorization"] == seen[1].headers["Authorization"]
-        invalid_email = "" if email else "user@example.com"
-        assert client.post("/api/v1/connections/jira", json={"email": invalid_email, "token": "jira-private"}).status_code == 400
+        assert seen[0].headers["Authorization"].startswith("Basic " if method == "basic" else "Bearer ")
+        invalid = {"email": ""} if method == "basic" else {"auth_method": "basic", "email": "svc_tip"}
+        assert client.post("/api/v1/connections/jira", json={**invalid, "token": "jira-private"}).status_code == 400
 
 
 def test_concurrent_analysis_batches_use_their_own_request_bodies(tmp_path, monkeypatch):

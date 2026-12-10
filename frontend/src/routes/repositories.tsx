@@ -13,8 +13,12 @@ function Repositories() {
   const navigate = Route.useNavigate()
   if (task) return <Navigate to="/requirements" search={{ task }} replace />
   return <RequirementsPanel
-    onTaskChange={(taskId, automatically) => {
-      void navigate({ to: '/requirements', search: { task: taskId, download: automatically || undefined } })
-    }}
-  />
-}
+  onTaskChange={(taskId) => {
+    void navigate({
+      to: '/requirements',
+      search: {
+        task: taskId,
+      },
+    })
+  }}
+/>}

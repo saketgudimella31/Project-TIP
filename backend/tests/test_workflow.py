@@ -143,6 +143,42 @@ def test_task_history_can_omit_large_results(tmp_path):
     assert completed_task["result"]["large_output"] == "x" * 50_000
 
 
+def test_task_history_search_pagination_names_and_output_summaries_persist(tmp_path):
+    app = create_app(settings(tmp_path))
+    store = app.state.store
+    task_ids = []
+    for index in range(4):
+        task = store.create({"kind": "analysis", "target_application": f"Payments {index}"})
+        task_ids.append(task["task_id"])
+        store.complete(task["task_id"], {"canonical": {"analysisSummary": {"totalRequirements": index + 1}}}, b"doc")
+    failed = store.create({"kind": "analysis", "target_application": "Payments failed"})
+    store.update(failed["task_id"], status="failed", error="Model rejected temperature")
+    ingest = store.create({"kind": "ingest", "repo_url": "https://example.com/100%_ready.git"})
+    store.complete(ingest["task_id"], {"repo_id": "repo-123"}, None)
+
+    with TestClient(app) as client:
+        first = client.get("/api/v1/tasks", params={
+            "search": "generate requirements - PAYMENTS", "status": "success", "limit": 2, "include_result": False,
+        }).json()
+        second = client.get("/api/v1/tasks", params={
+            "search": "generate requirements - PAYMENTS", "status": "success", "limit": 2, "offset": 2, "include_result": False,
+        }).json()
+        assert first["total_count"] == second["total_count"] == 4
+        assert first["status_counts"] == {"success": 5, "failed": 1}
+        assert {task["task_id"] for task in first["tasks"] + second["tasks"]} == set(task_ids)
+        assert all(task["task_name"].startswith("Generate requirements - Payments") for task in first["tasks"])
+        assert all(task["document_available"] and "generated" in task["output_summary"] for task in first["tasks"])
+        assert all("result" not in task for task in first["tasks"])
+        by_id = client.get("/api/v1/tasks", params={"search": failed["task_id"]}).json()
+        assert by_id["total_count"] == 1 and by_id["tasks"][0]["error"] == "Model rejected temperature"
+        literal = client.get("/api/v1/tasks", params={"search": "100%_ready"}).json()
+        assert literal["total_count"] == 1
+        assert literal["tasks"][0]["output_summary"] == "Indexed repository: repo-123"
+        assert client.get("/api/v1/tasks", params={"search": "' OR 1=1 --"}).json()["total_count"] == 0
+    reopened = Store(store.path)
+    assert reopened.list_tasks(search="100%_ready")["tasks"][0]["task_name"] == literal["tasks"][0]["task_name"]
+
+
 def test_clear_analysis_history_preserves_active_tasks_and_repository_indexes(tmp_path):
     app = create_app(settings(tmp_path, graph_backend="sqlite"))
     store = app.state.store
@@ -2798,6 +2834,7 @@ def test_jira_integration_extracts_adf_and_custom_acceptance(tmp_path, monkeypat
     config = settings(
         tmp_path, jira_base_url="https://jira.example", jira_email="test@example.com",
         jira_token=SecretStr("test-token"), jira_acceptance_field="customfield_10001",
+        jira_api_version="3", jira_auth_method="basic",
     )
     client_type = httpx.Client
 
@@ -3037,6 +3074,30 @@ def test_full_analysis_upload_poll_download_and_reload(tmp_path, monkeypatch):
         assert client.get("/api/v1/tasks").json()["total_count"] == 1
 
 
+def test_workflow_metrics_use_saved_analysis_timings_and_outcomes(tmp_path):
+    app = create_app(settings(tmp_path))
+    with TestClient(app) as client:
+        empty = client.get("/api/v1/metrics").text
+        assert 'tip_analysis_tasks{status="success"} 0\n' in empty
+        assert "tip_analysis_duration_seconds_count 0\n" in empty
+        store = app.state.store
+        for duration in (1000, 3000, None):
+            task = store.create({"kind": "analysis"})
+            store.complete(task["task_id"], {} if duration is None else {"duration_ms": duration}, b"")
+        for status in ("failed", "running", "pending", "cancelled"):
+            task = store.create({"kind": "analysis"})
+            store.update(task["task_id"], status=status, result={"duration_ms": 900000})
+        indexed = store.create({"kind": "ingest"})
+        store.complete(indexed["task_id"], {"duration_ms": 900000}, b"")
+        response = client.get("/api/v1/metrics")
+        assert response.status_code == 200
+        assert 'tip_analysis_tasks{status="success"} 3\n' in response.text
+        assert 'tip_analysis_tasks{status="failed"} 1\n' in response.text
+        assert 'tip_analysis_tasks{status="cancelled"} 1\n' in response.text
+        assert "tip_analysis_duration_seconds_sum 4\n" in response.text
+        assert "tip_analysis_duration_seconds_count 2\n" in response.text
+
+
 def test_browser_upload_limit_is_enforced_without_queuing(tmp_path):
     app = create_app(settings(
         tmp_path, max_upload_bytes=3,
@@ -3051,6 +3112,63 @@ def test_browser_upload_limit_is_enforced_without_queuing(tmp_path):
 
         assert response.status_code == 413
         assert "configured size limit" in response.json()["detail"]
+        assert client.get("/api/v1/tasks").json()["total_count"] == 0
+
+
+@pytest.mark.parametrize("code_bytes,evidence_bytes,expected_status", [(8, 2, 202), (9, 2, 413)])
+def test_browser_upload_shared_limit_and_boundary(tmp_path, monkeypatch, code_bytes, evidence_bytes, expected_status):
+    app = create_app(settings(
+        tmp_path, max_upload_bytes=10, max_supporting_file_bytes=2, max_files=2,
+        gateway_url="https://synthetic.example/completions",
+    ))
+    monkeypatch.setattr("tip.app.mermaid_renderer_issue", lambda: None)
+    monkeypatch.setattr(app.state.manager, "analyze", lambda *args: None)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/analysis",
+            data={"options": json.dumps({"target_application": "Orders"})},
+            files=[
+                ("code_files", ("source.py", b"x" * code_bytes, "text/plain")),
+                ("design_files", ("design.txt", b"x" * evidence_bytes, "text/plain")),
+            ],
+        )
+        assert response.status_code == expected_status, response.text
+        assert client.get("/api/v1/tasks").json()["total_count"] == (1 if expected_status == 202 else 0)
+
+
+@pytest.mark.parametrize("field", ["design_files", "requirements_files", "story_files"])
+def test_browser_upload_rejects_oversized_supporting_files_before_queuing(tmp_path, field):
+    app = create_app(settings(
+        tmp_path, max_upload_bytes=10, max_supporting_file_bytes=2,
+        gateway_url="https://synthetic.example/completions",
+    ))
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/analysis",
+            data={"options": json.dumps({"target_application": "Orders"})},
+            files={field: ("evidence.txt", b"abc", "text/plain")},
+        )
+        assert response.status_code == 413
+        assert "per-supporting-file limit of 2 bytes" in response.json()["detail"]
+        assert client.get("/api/v1/tasks").json()["total_count"] == 0
+
+
+def test_browser_upload_file_count_is_shared_between_panels(tmp_path):
+    app = create_app(settings(
+        tmp_path, max_files=1, max_upload_bytes=10,
+        gateway_url="https://synthetic.example/completions",
+    ))
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/analysis",
+            data={"options": json.dumps({"target_application": "Orders"})},
+            files=[
+                ("code_files", ("source.py", b"x", "text/plain")),
+                ("design_files", ("design.txt", b"x", "text/plain")),
+            ],
+        )
+        assert response.status_code == 400
+        assert "Too many files" in response.json()["detail"]
         assert client.get("/api/v1/tasks").json()["total_count"] == 0
 
 
@@ -3664,7 +3782,8 @@ def test_review_reference_correction_counts_requests_and_gates_exports(tmp_path,
             assert client.get(f"/api/v1/tasks/{task_id}/{export}").status_code == (200 if repair_succeeds else 409)
 
 
-def test_review_reference_correction_stops_before_another_request_when_cancelled(tmp_path):
+@pytest.mark.parametrize("phase", ["review", "candidate"])
+def test_consolidation_correction_stops_before_another_request_when_cancelled(tmp_path, phase):
     app = create_app(settings(tmp_path, gateway_url="https://synthetic.example/completions"))
     calls = []
 
@@ -3681,7 +3800,7 @@ def test_review_reference_correction_stops_before_another_request_when_cancelled
                     item["reference"] for item in payload["reviewSources"]
                 ]}]}
             plan = super().complete_json(system, payload, **kwargs)
-            plan["reviewItems"] = []
+            plan["reviewItems" if phase == "review" else "capabilities"] = []
             with app.state.manager.lock:
                 assert len(app.state.manager.events) == 1
                 app.state.manager.cancel(next(iter(app.state.manager.events)))
@@ -3701,15 +3820,19 @@ def test_review_reference_correction_stops_before_another_request_when_cancelled
             assert client.get(f"/api/v1/tasks/{task_id}/{export}").status_code == 409
 
 
-def test_invalid_final_consolidation_publishes_no_exports(tmp_path):
+@pytest.mark.parametrize("repair_succeeds", [True, False])
+def test_candidate_reference_correction_counts_requests_and_gates_exports(tmp_path, repair_succeeds):
     app = create_app(settings(tmp_path, gateway_url="https://synthetic.example/completions"))
+    calls = []
 
     class InvalidConsolidationGateway(SyntheticConsolidationGateway):
         analyze = staticmethod(sample_result)
 
         def complete_json(self, system, payload, **kwargs):
+            calls.append(payload)
             plan = super().complete_json(system, payload, **kwargs)
-            plan["capabilities"] = []
+            if len(calls) == 1 or not repair_succeeds:
+                plan["capabilities"] = []
             return plan
 
     app.state.manager.gateway = InvalidConsolidationGateway()
@@ -3721,10 +3844,20 @@ def test_invalid_final_consolidation_publishes_no_exports(tmp_path):
         assert response.status_code == 202
         task_id = response.json()["task_id"]
         task = wait_task(client, task_id)
-        assert task["status"] == "failed"
-        assert "every candidate exactly once" in task["error"]
-        for export in ("document", "analysis", "qtest-xlsx"):
-            assert client.get(f"/api/v1/tasks/{task_id}/{export}").status_code == 409
+        if repair_succeeds:
+            assert task["status"] == "success", task.get("error")
+            assert len(calls) == 2
+            assert task["result"]["analysis_efficiency"]["modelRequests"] == 3
+            assert task["result"]["consolidation_audit"]["candidateCorrectionAttempts"] == 1
+            assert task["result"]["analysis"]["highLevelRequirements"][0]["id"] == "FR-001"
+        else:
+            assert task["status"] == "failed"
+            assert len(calls) == 3
+            assert "every candidate exactly once" in task["error"]
+            assert "after 2 correction attempts" in task["error"]
+            assert task.get("result") is None
+        for export in ("document", "analysis", "qtest-xlsx", "artifacts.zip"):
+            assert client.get(f"/api/v1/tasks/{task_id}/{export}").status_code == (200 if repair_succeeds else 409)
 
 
 def test_supporting_only_does_not_claim_implementation(tmp_path):
@@ -3755,6 +3888,31 @@ def test_supporting_only_does_not_claim_implementation(tmp_path):
             for warning in task["result"]["consolidation_audit"]["originalReviewSources"]
         )
         assert analysis["warnings"] == []
+
+
+def test_analysis_can_defer_application_until_qtest_upload(tmp_path):
+    from tip.models import APPLICATION_PENDING
+    app = create_app(settings(tmp_path, gateway_url="https://gateway.example/completions",
+                              graph_backend="sqlite"))
+    app.state.manager.gateway = type("TestGateway", (SyntheticConsolidationGateway,), {
+        "analyze": staticmethod(sample_result)
+    })()
+    with TestClient(app) as client:
+        options = {"target_application": APPLICATION_PENDING, "defer_application": True}
+        response = client.post("/api/v1/analysis", data={"options": json.dumps(options)}, files={
+            "story_files": ("stories.json", json.dumps([{
+                "id": "US-1", "title": "Status", "description": "Display order status",
+            }]).encode(), "application/json"),
+        })
+        assert response.status_code == 202, response.text
+        task = wait_task(client, response.json()["task_id"])
+        assert task["status"] == "success", task.get("error")
+        assert task["metadata"]["application_deferred"] is True
+        assert task["result"]["canonical"]["project"]["projectName"] == APPLICATION_PENDING
+        assert client.get(f"/api/v1/tasks/{task['task_id']}/qtest-xlsx").status_code == 200
+        assert client.post("/api/v1/analysis", data={"options": json.dumps({
+            "target_application": "Orders", "defer_application": True,
+        })}).status_code == 422
 
 
 def test_failed_model_and_cancel_never_publish_documents(tmp_path):

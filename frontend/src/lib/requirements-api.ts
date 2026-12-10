@@ -5,6 +5,7 @@ const requirementsClient = axios.create({ baseURL: '/api/v1', timeout: 30_000 })
 
 export interface AnalysisOptions {
   target_application: string
+  defer_application?: boolean
   memory_project_id?: string
   analysis_mode: 'FULL' | 'INCREMENTAL' | 'UNKNOWN'
   code_source: 'uploads' | 'repository' | 'local' | 'indexed'
@@ -35,6 +36,7 @@ export interface ModelProfile {
   supports_temperature: boolean
   temperature_min: number
   temperature_max: number
+  temperature_default?: number | null
   supports_top_p?: boolean
   top_p_min?: number
   top_p_max?: number
@@ -56,13 +58,14 @@ export interface ConnectionStatus {
   qtest_connection_revision?: number
   jira_connected: boolean
   jira_configured: boolean
+  jira_base_url?: string
   jira_auth_method: 'auto' | 'basic' | 'bearer'
   require_connection_sessions: boolean
 }
 
 export interface QTestApplications {
   project_id: number
-  field_id: number
+  field_id: number | null
   applications: { label: string; value: string | null }[]
 }
 
@@ -70,13 +73,21 @@ export interface EvidenceImport {
   files: { name: string; content: string }[]
 }
 
-export interface QTestModuleResult {
+export interface QTestDestinationResult {
   project_id: number
   module_id: number | null
   module_name: string
+  connection: ConnectionStatus
+}
+
+export interface QTestModuleResult extends QTestDestinationResult {
   source_id: number
   source_type: 'requirement' | 'module'
-  connection: ConnectionStatus
+}
+
+export interface QTestModules {
+  project_id: number
+  modules: { id: number; name: string; parent_id: number | null; path: string }[]
 }
 
 export interface QTestAccessResult {
@@ -90,11 +101,13 @@ export interface QTestAccessResult {
 export interface QTestUploadResult {
   success: boolean
   message: string
+  destination?: { project_id: number; module_id: number | null; module_name: string }
   total_requirements?: number
   remaining_requirements?: number
   warnings?: string[]
-  created: { requirement_id: string; qtest_id: string }[]
-  already_uploaded: { requirement_id: string; qtest_id: string }[]
+  project_url?: string
+  created: { requirement_id: string; qtest_id: string; qtest_url?: string }[]
+  already_uploaded: { requirement_id: string; qtest_id: string; qtest_url?: string }[]
 }
 
 export interface Evidence {
@@ -143,12 +156,15 @@ export interface Analysis {
 
 export interface AnalysisTask {
   task_id: string
+  task_name?: string
+  output_summary?: string
+  document_available?: boolean
   status: 'pending' | 'running' | 'success' | 'failed' | 'cancelled'
   progress: number
   message: string
   created_at: string
   error?: string
-  metadata?: { kind?: string; target_application?: string }
+  metadata?: { kind?: string; target_application?: string; application_deferred?: boolean; repo_url?: string; filename?: string }
   result?: {
     analysis?: Analysis
     canonical?: {
@@ -249,12 +265,24 @@ export const requirementsApi = {
     await requirementsClient.post<QTestModuleResult>('/connections/qtest/resolve-module',
       { project_id, reference }, { timeout: 90_000 })
   ).data,
+  qtestModules: async (project_id: number, signal?: AbortSignal) => (
+    await requirementsClient.get<QTestModules>('/connections/qtest/modules',
+      { params: { project_id }, signal, timeout: 60_000 })
+  ).data,
+  selectQtestDestination: async (project_id: number, module_id: number | null) => (
+    await requirementsClient.post<QTestDestinationResult>('/connections/qtest/destination',
+      { project_id, module_id }, { timeout: 60_000 })
+  ).data,
+  createQtestModule: async (project_id: number, name: string, parent_id: number | null) => (
+    await requirementsClient.post<QTestDestinationResult>('/connections/qtest/modules',
+      { project_id, name, parent_id, confirmed: true }, { timeout: 90_000 })
+  ).data,
   checkQtestAccess: async (project_id: number) => (
     await requirementsClient.get<QTestAccessResult>('/connections/qtest/access',
       { params: { project_id }, timeout: 90_000 })
   ).data,
-  connectJira: async (email: string, token: string) => (
-    await requirementsClient.post<ConnectionStatus>('/connections/jira', { email, token })
+  connectJira: async (email: string, token: string, auth_method: 'basic' | 'bearer' = 'bearer') => (
+    await requirementsClient.post<ConnectionStatus>('/connections/jira', { email, token, auth_method })
   ).data,
   fetchJiraEvidence: async (issue_keys: string[]) => (
     await requirementsClient.post<EvidenceImport>('/connections/jira/evidence', { issue_keys }, { timeout: 0 })
@@ -267,13 +295,14 @@ export const requirementsApi = {
     await requirementsClient.delete<ConnectionStatus>(`/connections/${service}`)
   ).data,
   modelProfiles: async () => (await requirementsClient.get<{ models: ModelProfile[] }>('/models')).data.models,
-  uploadQtest: async (taskId: string, project_id: number, module_id?: number | null, field_mapping?: Record<string, unknown>, preserve_unmapped = false, allow_project_defaults = false, allow_observed_fields = false, omit_unmapped = false) => (
+  uploadQtest: async (taskId: string, project_id: number, _module_id?: number | null, field_mapping?: Record<string, unknown>, preserve_unmapped = false, allow_project_defaults = false, allow_observed_fields = false, omit_unmapped = false, application?: string) => (
     await requirementsClient.post<QTestUploadResult>(`/tasks/${taskId}/qtest-upload`,
-      { project_id, module_id, confirmed: true, ...(field_mapping ? { field_mapping } : {}),
+      { project_id, module_id: null, confirmed: true, ...(field_mapping ? { field_mapping } : {}),
         ...(preserve_unmapped ? { preserve_unmapped: true } : {}),
         ...(allow_project_defaults ? { allow_project_defaults: true } : {}),
         ...(allow_observed_fields ? { allow_observed_fields: true } : {}),
-        ...(omit_unmapped ? { omit_unmapped: true } : {}) }, { timeout: 0 })
+        ...(omit_unmapped ? { omit_unmapped: true } : {}),
+        ...(application ? { application } : {}) }, { timeout: 0 })
   ).data,
   openQtestBrowser: async (project_id: number) => (
     await requirementsClient.post<{ message: string }>('/connections/qtest/browser', { project_id }, { timeout: 90_000 })

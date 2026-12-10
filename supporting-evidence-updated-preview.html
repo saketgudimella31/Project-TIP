@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Supporting Evidence - Updated Button Sizing</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        .fade-in {
+            animation: fadeIn 0.2s ease-in-out;
+        }
+        @keyframes fadeIn {
+            from { opacity: 0; }
+            to { opacity: 1; }
+        }
+        button.rotate-90 svg {
+            transform: rotate(90deg);
+            transition: transform 0.2s ease-in-out;
+        }
+        button svg {
+            transition: transform 0.2s ease-in-out;
+        }
+    </style>
+</head>
+<body class="bg-gray-50 p-6">
+    <div class="max-w-4xl mx-auto">
+        <h1 class="text-2xl font-bold mb-6">Supporting Evidence - Updated Button Sizing</h1>
+        <p class="text-gray-600 mb-8">✅ All Upload buttons now have the same width (w-full)</p>
+
+        <!-- Supporting Evidence Container -->
+        <section class="rounded-lg border border-gray-200 bg-white overflow-hidden shadow-sm">
+            <div class="border-b border-gray-200 last:border-b-0">
+                <button onclick="toggleSection(this, 'design')" class="w-full flex items-center justify-between px-4 py-3 hover:bg-gray-100 transition-colors">
+                    <div class="flex items-center gap-3 flex-1">
+                        <span class="transition-transform duration-200">
+                            <svg class="h-4 w-4 text-gray-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 14l-7 7m0 0l-7-7m7 7V3"></path>
+                            </svg>
+                        </span>
+                        <div class="flex flex-col gap-0.5 text-left">
+                            <div class="text-sm font-semibold text-gray-900">Design Documents</div>
+                            <div class="text-xs text-gray-500">DOCX, PDF, TXT, MD</div>
+                        </div>
+                    </div>
+                </button>
+                
+                <div id="design" class="hidden px-4 py-3 bg-gray-50 border-t border-gray-200 space-y-3 fade-in">
+                    <div class="text-sm text-gray-600 font-medium">
+                        Supported: DOCX, PDF, TXT, MD • Max 50 MB per file
+                    </div>
+                    <div class="rounded-lg border border-dashed border-gray-300 bg-white p-4">
+                        <div class="flex items-center gap-3 mb-4">
+                            <span class="shrink-0 rounded-lg bg-gray-100 p-2 text-blue-600">
+                                <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path>
+                                </svg>
+                            </span>
+                        </div>
+                        <button class="w-full px-4 py-2 border border-gray-300 rounded bg-white hover:bg-gray-50 transition-colors flex items-center justify-center gap-2">
+                            <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
+                            </svg>
+                            <span>Upload</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Requirements Section -->
+            <div class="border-b border-gray-200 last:border-b-0">
+                <button onclick="toggleSection(this, 'requirements')" class="w-full flex items-center justify-between px-4 py-3 hover:bg-gray-100 transition-colors">
+                    <div class="flex items-center gap-3 flex-1">
+                        <span class="transition-transform duration-200">
+                            <svg class="h-4 w-4 text-gray-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 14l-7 7m0 0l-7-7m7 7V3"></path>
+                            </svg>
+                        </span>
+                        <div class="flex flex-col gap-0.5 text-left">
+                            <div class="text-sm font-semibold text-gray-900">Requirements</div>
+                            <div class="text-xs text-gray-500">XLSX, XLS, TXT, MD</div>
+                        </div>
+                    </div>
+                </button>
+                
+                <div id="requirements" class="px-4 py-3 bg-gray-50 border-t border-gray-200 space-y-3 fade-in">
+                    <div class="text-sm text-gray-600 font-medium">
+                        Supported: XLSX, XLS, TXT, MD • Max 50 MB per file
+                    </div>
+                    <div class="rounded-lg border border-dashed border-gray-300 bg-white p-4">
+                        <div class="flex items-center gap-3 mb-4">
+                            <span class="shrink-0 rounded-lg bg-gray-100 p-2 text-blue-600">
+                                <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6m0 0v6m0-6h6m-6 0H6"></path>
+                                </svg>
+                            </span>
+                        </div>
+                        <button class="w-full px-4 py-2 border border-gray-300 rounded bg-white hover:bg-gray-50 transition-colors flex items-center justify-center gap-2">
+                            <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
+                            </svg>
+                            <span>Upload</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Jira Stories Section -->
+            <div>
+                <button onclick="toggleSection(this, 'jira')" class="w-full flex items-center justify-between px-4 py-3 hover:bg-gray-100 transition-colors">
+                    <div class="flex items-center gap-3 flex-1">
+                        <span class="transition-transform duration-200">
+                            <svg class="h-4 w-4 text-gray-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 14l-7 7m0 0l-7-7m7 7V3"></path>
+                            </svg>
+                        </span>
+                        <div class="flex flex-col gap-0.5 text-left">
+                            <div class="text-sm font-semibold text-gray-900">Jira Stories</div>
+                            <div class="text-xs text-gray-500">Local or Jira</div>
+                        </div>
+                    </div>
+                </button>
+                
+                <div id="jira" class="hidden px-4 py-3 bg-gray-50 border-t border-gray-200 space-y-4 fade-in">
+                    <div role="radiogroup" aria-label="Jira story source" class="flex items-center gap-3">
+                        <label class="cursor-pointer flex items-center gap-2">
+                            <input type="radio" name="jira-source" value="files" checked class="sr-only peer" onchange="updateJiraMode(this)">
+                            <span class="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium border border-gray-300 peer-checked:border-blue-600 peer-checked:bg-blue-600 peer-checked:text-white transition-colors h-7 whitespace-nowrap">
+                                <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
+                                </svg>
+                                Local
+                            </span>
+                        </label>
+                        <label class="cursor-pointer flex items-center gap-2">
+                            <input type="radio" name="jira-source" value="jira" class="sr-only peer" onchange="updateJiraMode(this)">
+                            <span class="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium border border-gray-300 peer-checked:border-blue-600 peer-checked:bg-blue-600 peer-checked:text-white transition-colors h-7 whitespace-nowrap">
+                                <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z"></path>
+                                </svg>
+                                Jira
+                            </span>
+                        </label>
+                    </div>
+
+                    <div id="jira-local" class="space-y-3">
+                        <div class="text-sm text-gray-600 font-medium">
+                            Supported: JSON, TXT, MD • Max 50 MB per file
+                        </div>
+                        <div class="rounded-lg border border-dashed border-gray-300 bg-white p-4">
+                            <div class="flex items-center gap-3 mb-4">
+                                <span class="shrink-0 rounded-lg bg-gray-100 p-2 text-blue-600">
+                                    <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path>
+                                    </svg>
+                                </span>
+                            </div>
+                            <button class="w-full px-4 py-2 border border-gray-300 rounded bg-white hover:bg-gray-50 transition-colors flex items-center justify-center gap-2">
+                                <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
+                                </svg>
+                                <span>Upload</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div id="jira-remote" class="hidden space-y-3">
+                        <div class="text-sm text-gray-600 font-medium">
+                            Fetch up to 20 Jira stories by issue key
+                        </div>
+                        <button class="px-3 py-2 border border-gray-300 rounded bg-white hover:bg-gray-50 transition-colors flex items-center gap-1.5 text-xs font-medium text-gray-700">
+                            <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
+                            </svg>
+                            Connect Account
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Comparison Note -->
+        <div class="mt-8 p-4 bg-blue-50 border border-blue-200 rounded-lg">
+            <h3 class="font-semibold text-blue-900 mb-2">✅ Changes Made:</h3>
+            <ul class="text-sm text-blue-800 space-y-1">
+                <li>• All three sections now use <code class="bg-white px-2 py-1 rounded">compact={false}</code></li>
+                <li>• All Upload buttons now have <code class="bg-white px-2 py-1 rounded">w-full</code> class for consistent width</li>
+                <li>• Design Documents, Requirements, and Jira Stories buttons are now the same length</li>
+                <li>• Button styling and padding remain consistent across all sections</li>
+            </ul>
+        </div>
+    </div>
+
+    <script>
+        function toggleSection(button, sectionId) {
+            const section = document.getElementById(sectionId);
+            const svg = button.querySelector('svg');
+            
+            if (section.classList.contains('hidden')) {
+                section.classList.remove('hidden');
+                svg.style.transform = 'rotate(90deg)';
+            } else {
+                section.classList.add('hidden');
+                svg.style.transform = 'rotate(0deg)';
+            }
+        }
+
+        function updateJiraMode(radio) {
+            const local = document.getElementById('jira-local');
+            const remote = document.getElementById('jira-remote');
+            
+            if (radio.value === 'files') {
+                local.classList.remove('hidden');
+                remote.classList.add('hidden');
+            } else {
+                local.classList.add('hidden');
+                remote.classList.remove('hidden');
+            }
+        }
+
+        // Expand all sections by default for preview
+        document.getElementById('design').classList.remove('hidden');
+        document.getElementById('requirements').classList.remove('hidden');
+        document.getElementById('jira').classList.remove('hidden');
+        
+        document.querySelectorAll('.transition-transform').forEach(el => {
+            el.style.transform = 'rotate(90deg)';
+        });
+    </script>
+</body>
+</html>

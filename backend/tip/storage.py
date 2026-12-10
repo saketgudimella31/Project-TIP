@@ -107,6 +107,17 @@ class Store:
                     requirement_id TEXT NOT NULL, state TEXT NOT NULL, remote_id TEXT,
                     PRIMARY KEY (task_id, server, project_id, requirement_id)
                 );
+                CREATE TABLE IF NOT EXISTS qtest_upload_destinations (
+                    task_id TEXT NOT NULL, server TEXT NOT NULL, project_id INTEGER NOT NULL,
+                    application_name TEXT NOT NULL, state TEXT NOT NULL,
+                    module_id INTEGER, module_name TEXT, created_parent_id INTEGER,
+                    PRIMARY KEY (task_id, server, project_id)
+                );
+                CREATE TABLE IF NOT EXISTS qtest_upload_applications (
+                    task_id TEXT NOT NULL, server TEXT NOT NULL, project_id INTEGER NOT NULL,
+                    application_name TEXT NOT NULL,
+                    PRIMARY KEY (task_id, server, project_id)
+                );
                 CREATE VIRTUAL TABLE IF NOT EXISTS source_fts USING fts5(
                     content, path, repo_id UNINDEXED, artifact_id UNINDEXED
                 );
@@ -327,21 +338,59 @@ class Store:
 
     def list_tasks(
         self, status: str | None = None, limit: int = 100, *,
-        include_result: bool = True,
+        include_result: bool = True, search: str = "", offset: int = 0,
     ) -> dict:
+        name_sql = """
+            CASE json_extract(body, '$.metadata.kind')
+                WHEN 'analysis' THEN 'Generate requirements'
+                WHEN 'ingest' THEN 'Index repository'
+                ELSE 'Process document'
+            END || COALESCE(
+                ' - ' || NULLIF(json_extract(body, '$.metadata.target_application'), ''),
+                ' - ' || NULLIF(json_extract(body, '$.metadata.repo_url'), ''),
+                ' - ' || NULLIF(json_extract(body, '$.metadata.filename'), ''), ''
+            )
+        """
+        conditions = []
+        params = []
+        if status:
+            conditions.append("status=?")
+            params.append(status)
+        if search.strip():
+            conditions.append(f"instr(lower(({name_sql}) || ' ' || id), lower(?)) > 0")
+            params.append(search.strip())
+        clauses = "WHERE " + " AND ".join(conditions) if conditions else ""
         with self.connect() as db:
-            clauses = "WHERE status=?" if status else ""
-            params = (status,) if status else ()
             total = db.execute(f"SELECT count(*) FROM tasks {clauses}", params).fetchone()[0]
+            counts = {row["status"]: row["count"] for row in db.execute(
+                "SELECT status, count(*) AS count FROM tasks GROUP BY status",
+            )}
             rows = db.execute(
-                f"SELECT body FROM tasks {clauses} "
-                "ORDER BY created_at DESC, id DESC LIMIT ?", (*params, limit),
+                f"SELECT body, {name_sql} AS task_name, document IS NOT NULL AS document_available "
+                f"FROM tasks {clauses} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                (*params, limit, offset),
             ).fetchall()
-        tasks = [json.loads(row["body"]) for row in rows]
-        if not include_result:
-            for task in tasks:
+        tasks = []
+        for row in rows:
+            task = json.loads(row["body"])
+            task["task_name"] = row["task_name"]
+            task["document_available"] = bool(row["document_available"])
+            result = task.get("result") or {}
+            count = ((result.get("canonical") or {}).get("analysisSummary") or {}).get("totalRequirements")
+            if task["status"] == "success":
+                if type(count) is int:
+                    summary = f"{count} requirement{'s' if count != 1 else ''} generated"
+                elif result.get("repo_id"):
+                    summary = f"Indexed repository: {result['repo_id']}"
+                else:
+                    summary = "Requirements report generated" if task["document_available"] else task.get("message", "Completed")
+            else:
+                summary = "Output pending" if task["status"] in {"pending", "running"} else "No report published"
+            task["output_summary"] = summary
+            if not include_result:
                 task.pop("result", None)
-        return {"tasks": tasks, "total_count": total}
+            tasks.append(task)
+        return {"tasks": tasks, "total_count": total, "status_counts": counts}
 
     def clear_analysis_history(self) -> dict:
         with self.lock, self.connect() as db:
@@ -802,6 +851,18 @@ class Store:
             tasks = db.execute(
                 "SELECT json_extract(body,'$.status') status,count(*) n FROM tasks GROUP BY status"
             ).fetchall()
+            analysis_runs = db.execute("""
+                WITH runs AS (
+                    SELECT status,
+                        CASE WHEN status='success'
+                            AND json_type(body, '$.result.duration_ms') IN ('integer', 'real')
+                            AND json_extract(body, '$.result.duration_ms') >= 0
+                        THEN json_extract(body, '$.result.duration_ms') / 1000.0 END AS seconds
+                    FROM tasks WHERE json_extract(body, '$.metadata.kind')='analysis'
+                )
+                SELECT status, count(*) n, count(seconds) timed, coalesce(sum(seconds), 0) seconds
+                FROM runs GROUP BY status
+            """).fetchall()
             files = db.execute("SELECT count(*) FROM artifacts").fetchone()[0]
             analyses = db.execute("SELECT count(*) FROM analysis_records").fetchone()[0]
             requirements = db.execute("SELECT count(*) FROM requirements").fetchone()[0]
@@ -813,7 +874,17 @@ class Store:
             }
         lines = ["# TYPE tip_tasks gauge"]
         lines.extend(f'tip_tasks{{status="{row["status"]}"}} {row["n"]}' for row in tasks)
+        analysis_counts = {row["status"]: row["n"] for row in analysis_runs}
+        lines.append("# TYPE tip_analysis_tasks gauge")
+        lines.extend(
+            f'tip_analysis_tasks{{status="{status}"}} {analysis_counts.get(status, 0)}'
+            for status in ("pending", "running", "success", "failed", "cancelled")
+        )
         lines.extend([
+            "# TYPE tip_analysis_duration_seconds_sum gauge",
+            f"tip_analysis_duration_seconds_sum {sum(row['seconds'] for row in analysis_runs):g}",
+            "# TYPE tip_analysis_duration_seconds_count gauge",
+            f"tip_analysis_duration_seconds_count {sum(row['timed'] for row in analysis_runs)}",
             "# TYPE tip_indexed_files gauge", f"tip_indexed_files {files}",
             "# TYPE tip_saved_analyses gauge", f"tip_saved_analyses {analyses}",
             "# TYPE tip_saved_requirements gauge", f"tip_saved_requirements {requirements}",
