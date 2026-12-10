@@ -113,6 +113,11 @@ class Store:
                     module_id INTEGER, module_name TEXT, created_parent_id INTEGER,
                     PRIMARY KEY (task_id, server, project_id)
                 );
+                CREATE TABLE IF NOT EXISTS qtest_upload_applications (
+                    task_id TEXT NOT NULL, server TEXT NOT NULL, project_id INTEGER NOT NULL,
+                    application_name TEXT NOT NULL,
+                    PRIMARY KEY (task_id, server, project_id)
+                );
                 CREATE VIRTUAL TABLE IF NOT EXISTS source_fts USING fts5(
                     content, path, repo_id UNINDEXED, artifact_id UNINDEXED
                 );

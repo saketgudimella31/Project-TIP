@@ -7,6 +7,9 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+DEFAULT_JIRA_BASE_URL = "https://enterprise-jira.onefiserv.net"
+
+
 class ModelProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str = Field(min_length=1, max_length=200)
@@ -110,16 +113,21 @@ class Settings(BaseSettings):
         "github.com,gitlab.com,bitbucket.org,gitlab.onefiserv.net"
     )
     local_source_root: Path | None = None
-    jira_base_url: str = ""
+    jira_base_url: str = DEFAULT_JIRA_BASE_URL
     jira_email: str = ""
     jira_token: SecretStr = SecretStr("")
-    jira_api_version: str = "3"
-    jira_auth_method: Literal["auto", "basic", "bearer"] = "auto"
+    jira_api_version: str = "2"
+    jira_auth_method: Literal["auto", "basic", "bearer"] = "bearer"
     jira_acceptance_field: str = ""
     qtest_base_url: str = ""
     # Optional existing RAG service. Its summaries select local source files;
     # they are never substituted for implementation evidence.
     rag_base_url: str = ""
+
+    @field_validator("jira_base_url", mode="before")
+    @classmethod
+    def default_jira_server(cls, value: object) -> object:
+        return value.strip() or DEFAULT_JIRA_BASE_URL if isinstance(value, str) else value
 
     @field_validator("local_source_root", "gateway_models_file", mode="before")
     @classmethod

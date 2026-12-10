@@ -25,7 +25,7 @@ export function Dashboard() {
     <header className="page-header">
       <div>
         <h2 className="page-title flex items-center gap-3"><Home className="h-7 w-7 shrink-0 text-primary" aria-hidden="true" />Dashboard</h2>
-        <p className="page-description">Generate requirements from source code and supporting evidence.</p>
+        <p className="page-description">Start an analysis from source code, supporting evidence, or both.</p>
       </div>
     </header>
     {health.isError && !connections.isError && <ErrorNotice title="Backend status unavailable" details={errorMessage(health.error)}>

@@ -27,6 +27,7 @@ import {
 type DocumentDownloadProps = {
   taskId: string
   projectName?: string
+  applicationDeferred?: boolean
   connectedProjectId?: number | null
   connectedModuleId?: number | null
   requirementCount?: number
@@ -35,6 +36,11 @@ type DocumentDownloadProps = {
   qtestStep?: boolean
   onOpenQtestStep?: () => void
   onCloseQtestStep?: () => void
+  applicationScope?: string
+  applications?: { label: string; value: string | null }[]
+  applicationsLoading?: boolean
+  applicationsError?: string
+  onRefreshApplications?: () => void
 }
 
 type ApiImportState = {
@@ -46,6 +52,7 @@ type ApiImportState = {
 export function DocumentDownload({
   taskId,
   projectName,
+  applicationDeferred = false,
   connectedProjectId,
   requirementCount,
   connectionControls,
@@ -53,6 +60,11 @@ export function DocumentDownload({
   qtestStep = false,
   onOpenQtestStep,
   onCloseQtestStep,
+  applicationScope,
+  applications = [],
+  applicationsLoading = false,
+  applicationsError,
+  onRefreshApplications,
 }: DocumentDownloadProps) {
   const [reviewedReport, setReviewedReport] = useState<
     string | null
@@ -64,10 +76,18 @@ export function DocumentDownload({
   const [apiImport, setApiImport] =
     useState<ApiImportState | null>(null)
 
+  const [applicationChoice, setApplicationChoice] = useState<{ scope: string; label: string } | null>(null)
+  const selectionScope = applicationScope ?? String(connectedProjectId ?? '')
+  const application = applicationChoice?.scope === selectionScope &&
+    applications.some((item) => item.label === applicationChoice.label && item.value !== null)
+    ? applicationChoice.label : ''
+
   const reviewKey = JSON.stringify([
     taskId,
     connectedProjectId ?? null,
     projectName ?? null,
+    selectionScope,
+    application,
   ])
 
   const reviewed = reviewedReport === reviewKey
@@ -88,6 +108,9 @@ export function DocumentDownload({
       operationInFlight.current ||
       destinationPending ||
       !reviewed ||
+      !application ||
+      applicationsLoading ||
+      Boolean(applicationsError) ||
       currentApiImport?.result?.success
     ) {
       return
@@ -136,6 +159,7 @@ export function DocumentDownload({
           false,
           true,
           true,
+          application,
         )
 
       if (currentReviewKey.current === reviewKey) {
@@ -220,20 +244,14 @@ export function DocumentDownload({
           )}
         </div>
 
-        <div
-          className={
-            connectionControls
-              ? 'qtest-publish-layout'
-              : 'space-y-4'
-          }
-        >
+        <div className="workflow-panel space-y-5">
           {connectionControls && (
             <fieldset
               disabled={uploadingApi}
               aria-label="qTest connection settings"
-              className="workflow-panel qtest-connection-pane"
+              className="min-w-0 space-y-4 border-b pb-5"
             >
-              <h3 className="qtest-pane-title">
+              <h3 className="text-lg font-semibold">
                 Connection
               </h3>
 
@@ -243,9 +261,9 @@ export function DocumentDownload({
 
           <section
             aria-label="Report review"
-            className="workflow-panel qtest-review-pane"
+            className="min-w-0 space-y-4"
           >
-            <h3 className="qtest-pane-title">
+            <h3 className="text-lg font-semibold">
               Report review
             </h3>
 
@@ -273,12 +291,13 @@ export function DocumentDownload({
 
                   <dd className="break-words font-semibold">
                     {currentApiImport?.result?.destination?.module_name
-                      ?? projectName
-                      ?? "Named after this report's Target application"}
+                      ?? (applicationDeferred ? application || null : projectName)
+                      ?? (applicationDeferred ? 'Select an application' : "Named after this report's Target application")}
                   </dd>
                   <dd className="text-xs text-muted-foreground">
-                    Each new report creates a folder directly under qTest Requirements,
-                    using its Target application name. Retrying a report reuses its original folder.
+                    {applicationDeferred
+                      ? 'A folder named after the selected application is created directly under qTest Requirements. Retries reuse it.'
+                      : 'Each new report creates a folder directly under qTest Requirements, using its Target application name. Retrying a report reuses its original folder.'}
                   </dd>
                 </div>
               </dl>
@@ -288,6 +307,32 @@ export function DocumentDownload({
               </p>
             )}
 
+            <div className="space-y-2 rounded-lg border border-primary/30 bg-primary/5 p-4">
+              <label htmlFor="qtest-upload-application" className="text-sm font-semibold text-primary">Application</label>
+              <select
+                id="qtest-upload-application"
+                className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                value={application}
+                disabled={!connectedProjectId || uploadingApi || applicationsLoading || Boolean(applicationsError)}
+                onChange={(event) => setApplicationChoice({ scope: selectionScope, label: event.target.value })}
+              >
+                <option value="">Select a qTest application</option>
+                {applications.filter((item) => item.value !== null).map((item) =>
+                  <option key={item.label} value={item.label}>{item.label}</option>,
+                )}
+              </select>
+              <p className="text-xs font-medium text-foreground">
+                This is the qTest Application field assigned to every uploaded requirement.
+                {applicationDeferred ? ' It also names the new qTest folder.' : ' The report folder remains unchanged.'}
+                {' '}Retries must use the same application.
+              </p>
+              {applicationsLoading && <p role="status">Loading qTest applications...</p>}
+              {applicationsError && <p role="alert">Could not load qTest applications: {applicationsError}</p>}
+              {!applicationsLoading && !applicationsError && connectedProjectId && applications.length === 0 &&
+                <p role="note">No active qTest applications are available for this project.</p>}
+              {onRefreshApplications && <Button type="button" variant="outline" disabled={!connectedProjectId || uploadingApi || applicationsLoading} onClick={onRefreshApplications}>Refresh applications</Button>}
+            </div>
+
             <label className="flex cursor-pointer items-start gap-3 rounded-lg border p-4 text-sm font-medium">
               <input
                 type="checkbox"
@@ -296,7 +341,10 @@ export function DocumentDownload({
                 disabled={
                   uploadingApi ||
                   destinationPending ||
-                  !connectedProjectId
+                  !connectedProjectId ||
+                  !application ||
+                  applicationsLoading ||
+                  Boolean(applicationsError)
                 }
                 onChange={(event) =>
                   setReviewedReport(
@@ -334,6 +382,9 @@ export function DocumentDownload({
                   uploadingApi ||
                   destinationPending ||
                   !connectedProjectId ||
+                  !application ||
+                  applicationsLoading ||
+                  Boolean(applicationsError) ||
                   !reviewed ||
                   requirementCount === 0 ||
                   Boolean(

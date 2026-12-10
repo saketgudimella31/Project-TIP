@@ -69,11 +69,12 @@ const DialogDescription = ({ className, children, ...props }: React.ComponentPro
   )
 }
 
-const ConfirmationDialog = ({ open, onOpenChange, title, description, confirmLabel, onConfirm }: {
+const ConfirmationDialog = ({ open, onOpenChange, title, description, descriptionClassName, confirmLabel, onConfirm }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   title: string
   description: string
+  descriptionClassName?: string
   confirmLabel: string
   onConfirm: React.MouseEventHandler<HTMLButtonElement>
 }) => {
@@ -95,7 +96,7 @@ const ConfirmationDialog = ({ open, onOpenChange, title, description, confirmLab
     >
       <DialogHeader>
         <DialogTitle>{title}</DialogTitle>
-        <DialogDescription className="mt-3">{description}</DialogDescription>
+        <DialogDescription className={cn('mt-3', descriptionClassName)}>{description}</DialogDescription>
       </DialogHeader>
       <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
         <Button ref={cancelButton} type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>

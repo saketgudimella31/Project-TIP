@@ -2834,6 +2834,7 @@ def test_jira_integration_extracts_adf_and_custom_acceptance(tmp_path, monkeypat
     config = settings(
         tmp_path, jira_base_url="https://jira.example", jira_email="test@example.com",
         jira_token=SecretStr("test-token"), jira_acceptance_field="customfield_10001",
+        jira_api_version="3", jira_auth_method="basic",
     )
     client_type = httpx.Client
 
@@ -3887,6 +3888,31 @@ def test_supporting_only_does_not_claim_implementation(tmp_path):
             for warning in task["result"]["consolidation_audit"]["originalReviewSources"]
         )
         assert analysis["warnings"] == []
+
+
+def test_analysis_can_defer_application_until_qtest_upload(tmp_path):
+    from tip.models import APPLICATION_PENDING
+    app = create_app(settings(tmp_path, gateway_url="https://gateway.example/completions",
+                              graph_backend="sqlite"))
+    app.state.manager.gateway = type("TestGateway", (SyntheticConsolidationGateway,), {
+        "analyze": staticmethod(sample_result)
+    })()
+    with TestClient(app) as client:
+        options = {"target_application": APPLICATION_PENDING, "defer_application": True}
+        response = client.post("/api/v1/analysis", data={"options": json.dumps(options)}, files={
+            "story_files": ("stories.json", json.dumps([{
+                "id": "US-1", "title": "Status", "description": "Display order status",
+            }]).encode(), "application/json"),
+        })
+        assert response.status_code == 202, response.text
+        task = wait_task(client, response.json()["task_id"])
+        assert task["status"] == "success", task.get("error")
+        assert task["metadata"]["application_deferred"] is True
+        assert task["result"]["canonical"]["project"]["projectName"] == APPLICATION_PENDING
+        assert client.get(f"/api/v1/tasks/{task['task_id']}/qtest-xlsx").status_code == 200
+        assert client.post("/api/v1/analysis", data={"options": json.dumps({
+            "target_application": "Orders", "defer_application": True,
+        })}).status_code == 422
 
 
 def test_failed_model_and_cancel_never_publish_documents(tmp_path):

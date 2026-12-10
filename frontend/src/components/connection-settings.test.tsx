@@ -8,6 +8,7 @@ import { requirementsApi, type ConnectionStatus } from '../lib/requirements-api'
 const disconnected: ConnectionStatus = {
   gateway_configured: true, gateway_connected: false, qtest_configured: true, qtest_connected: false,
   qtest_project_id: null, jira_configured: true, jira_connected: false, jira_auth_method: 'auto',
+  jira_base_url: 'https://enterprise-jira.onefiserv.net',
   require_connection_sessions: true,
 }
 
@@ -76,11 +77,12 @@ it('connects embedded Jira without submitting or nesting the analysis form', asy
   expect(screen.getByRole('form', { name: 'Analysis' }).querySelector('form')).toBeNull()
   expect(screen.queryByRole('heading', { name: 'Jira' })).toBeNull()
   expect(screen.queryByText('Optional', { exact: true })).toBeNull()
-  fireEvent.change(screen.getByLabelText('Jira API token or personal access token'), { target: { value: 'private-pat' } })
-  fireEvent.keyDown(screen.getByLabelText('Jira API token or personal access token'), { key: 'Enter' })
-  await waitFor(() => expect(requirementsApi.connectJira).toHaveBeenCalledExactlyOnceWith('', 'private-pat'))
+  fireEvent.change(screen.getByLabelText('Jira service-account name'), { target: { value: 'svc_tip' } })
+  fireEvent.change(screen.getByLabelText('Jira bearer token'), { target: { value: 'private-pat' } })
+  fireEvent.keyDown(screen.getByLabelText('Jira bearer token'), { key: 'Enter' })
+  await waitFor(() => expect(requirementsApi.connectJira).toHaveBeenCalledExactlyOnceWith('svc_tip', 'private-pat', 'bearer'))
   expect(submitAnalysis).not.toHaveBeenCalled()
-  expect(screen.getByLabelText('Jira API token or personal access token')).toHaveValue('')
+  expect(screen.getByLabelText('Jira bearer token')).toHaveValue('')
 })
 
 it('retains verified Gateway fields masked, outside query data and browser storage, until disconnect', async () => {
@@ -318,7 +320,8 @@ it('blocks report review while an edited project has not been connected', async 
   expect(client.getQueryData<ConnectionStatus>(['connections'])?.qtest_module_id).toBe(12)
 })
 
-it.each(['auto', 'basic'] as const)('accepts a Jira service-account username with %s authentication', async (method) => {
+it('preserves explicitly administrator-configured Basic authentication', async () => {
+  const method = 'basic'
   vi.spyOn(requirementsApi, 'connectJira').mockResolvedValue({ ...disconnected, jira_connected: true, jira_auth_method: method })
   dashboard({ ...disconnected, jira_auth_method: method })
   const form = screen.getByRole('form', { name: 'Jira connection' })
@@ -326,35 +329,62 @@ it.each(['auto', 'basic'] as const)('accepts a Jira service-account username wit
   const account = screen.getByLabelText('Jira service-account name')
   expect(account).toHaveAttribute('type', 'text')
   expect(screen.queryByLabelText(/Jira email/)).toBeNull()
-  if (method === 'basic') expect(account).toBeRequired()
+  expect(account).toBeRequired()
   fireEvent.change(account, { target: { value: 'svc_tip' } })
-  fireEvent.change(screen.getByLabelText('Jira API token or personal access token'), { target: { value: 'private-token' } })
+  fireEvent.change(screen.getByLabelText('Jira API token'), { target: { value: 'private-token' } })
   expect(form).toBeValid()
   fireEvent.submit(form)
-  await waitFor(() => expect(requirementsApi.connectJira).toHaveBeenCalledExactlyOnceWith('svc_tip', 'private-token'))
+  await waitFor(() => expect(requirementsApi.connectJira).toHaveBeenCalledExactlyOnceWith('svc_tip', 'private-token', 'basic'))
   expect(await within(form).findByText('Verified connection')).toBeVisible()
-  expect(screen.getByLabelText('Jira API token or personal access token')).toHaveValue('')
+  expect(screen.getByLabelText('Jira API token')).toHaveValue('')
 })
 
-it('blocks Jira verification when the backend base URL is missing', async () => {
-  dashboard({ ...disconnected, jira_configured: false })
+it.each(['auto', 'bearer'] as const)('asks only for service-account name and Bearer token with %s configuration', async (method) => {
+  const user = userEvent.setup()
+  const connect = vi.spyOn(requirementsApi, 'connectJira').mockResolvedValue({
+    ...disconnected, jira_connected: true, jira_auth_method: 'bearer',
+  })
+  dashboard({ ...disconnected, jira_auth_method: method })
   const form = screen.getByRole('form', { name: 'Jira connection' })
-  expect(await within(form).findByText('Jira server not configured. Set TIP_JIRA_BASE_URL.')).toBeVisible()
-  expect(within(form).getByRole('button', { name: 'Verify and connect' })).toBeDisabled()
-  expect(within(form).getByLabelText('Jira API token or personal access token')).toBeDisabled()
+  await within(form).findByText(/https:\/\/enterprise-jira\.onefiserv\.net/)
+  const account = within(form).getByLabelText('Jira service-account name')
+  const token = within(form).getByLabelText('Jira bearer token')
+  const verify = within(form).getByRole('button', { name: 'Verify and connect' })
+  expect(form.querySelectorAll('input')).toHaveLength(2)
+  expect(within(form).queryByLabelText('Jira server URL')).toBeNull()
+  expect(within(form).queryByRole('combobox')).toBeNull()
+  expect(account).toBeEnabled()
+  expect(token).toBeEnabled()
+  expect(token).toHaveAttribute('type', 'password')
+  expect(verify).toBeEnabled()
+  await user.type(token, 'private-pat')
+  await user.click(verify)
+  expect(connect).not.toHaveBeenCalled()
+  expect(account).toBeInvalid()
+  await user.type(account, 'svc_tip')
+  await user.click(verify)
+  await waitFor(() => expect(connect).toHaveBeenCalledExactlyOnceWith('svc_tip', 'private-pat', 'bearer'))
+  expect(await within(form).findByText('Verified connection')).toBeVisible()
+  expect(token).toHaveValue('')
 })
 
-it('uses configured Bearer Jira authentication and a valid connection query function', async () => {
-  vi.spyOn(requirementsApi, 'connectJira').mockResolvedValue({ ...disconnected, jira_connected: true, jira_auth_method: 'bearer' })
-  dashboard({ ...disconnected, jira_auth_method: 'bearer' })
-  await screen.findByText('Bearer/PAT authentication is configured.', { exact: false })
-  expect(screen.queryByLabelText(/Jira email/)).toBeNull()
-  expect(screen.queryByLabelText('Jira service-account name')).toBeNull()
-  fireEvent.change(screen.getByLabelText('Jira API token or personal access token'), { target: { value: 'private-pat' } })
-  fireEvent.submit(screen.getByRole('form', { name: 'Jira connection' }))
-  await waitFor(() => expect(requirementsApi.connectJira).toHaveBeenCalledWith('', 'private-pat'))
-  expect(requirementsApi.connections).toHaveBeenCalled()
-  expect(screen.getByLabelText('Jira API token or personal access token')).toHaveValue('')
+it('keeps the two credential fields editable when Jira denies access', async () => {
+  vi.spyOn(requirementsApi, 'connectJira').mockRejectedValue(new Error('Jira connection check returned HTTP 403.'))
+  dashboard()
+  const form = screen.getByRole('form', { name: 'Jira connection' })
+  await within(form).findByText('Ready to connect')
+  const account = screen.getByLabelText('Jira service-account name')
+  const token = screen.getByLabelText('Jira bearer token')
+  fireEvent.change(account, { target: { value: 'svc_tip' } })
+  fireEvent.change(token, { target: { value: 'private-token' } })
+  fireEvent.submit(form)
+  expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 403')
+  expect(within(form).queryByText('Verified connection')).toBeNull()
+  expect(account).toBeEnabled()
+  expect(account).toHaveValue('svc_tip')
+  expect(token).toBeEnabled()
+  expect(token).toHaveValue('')
+  expect(within(form).getByRole('button', { name: 'Verify and connect' })).toBeEnabled()
 })
 
 it.each([

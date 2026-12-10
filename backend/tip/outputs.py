@@ -16,7 +16,7 @@ from docx.shared import Inches, Pt, RGBColor
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from .models import AnalysisResult
+from .models import APPLICATION_PENDING, AnalysisResult
 from .utils.text_sanitizer import sanitize_analysis_text, sanitize_generated_text as strip_html
 
 QTEST_COLUMNS = (
@@ -398,6 +398,7 @@ def create_qtest_workbook(canonical: dict) -> bytes:
     cover = workbook.active
     cover.title = "Cover Page"
     project = canonical["project"]
+    application_pending = project["projectName"] == APPLICATION_PENDING
     metadata = [
         ("Project Name", project["projectName"]),
         ("Exported On", exported_at),
@@ -464,6 +465,12 @@ def create_qtest_workbook(canonical: dict) -> bytes:
             "Review Required": "Yes",
         }
         sheet.append([_safe_excel(values[column]) for column in QTEST_COLUMNS])
+    if application_pending:
+        application_column = QTEST_COLUMNS.index("Application") + 1
+        for row in range(1, sheet.max_row + 1):
+            cell = sheet.cell(row=row, column=application_column)
+            cell.fill = PatternFill("solid", fgColor="C00000")
+            cell.font = Font(bold=row == 1, color="FFFFFF")
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
     for column, width in {

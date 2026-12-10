@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from .config import Settings
-from .extraction import Extractor, JiraStoryError, jira_stories
+from .extraction import Extractor, JiraStoryError, jira_request_auth, jira_stories
 from .gateway import Gateway, GatewayError
 from .models import GenerationOptions, StoryEvidence
 from .qtest import (
@@ -103,6 +103,7 @@ class JiraConnection(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     email: str = Field(default="", max_length=320)
     token: SecretStr = Field(min_length=1, max_length=4096)
+    auth_method: Literal["basic", "bearer"] | None = None
 
     @field_validator("token")
     @classmethod
@@ -156,6 +157,7 @@ class ConnectionSessions:
             if self.jira is not None:
                 config = config.model_copy(update={
                     "jira_email": self.jira.email, "jira_token": self.jira.token,
+                    "jira_auth_method": self.jira.auth_method or config.jira_auth_method,
                 })
             return config
 
@@ -188,8 +190,9 @@ class ConnectionSessions:
                 "qtest_module_id": self.qtest.module_id if self.qtest else None,
                 "qtest_connection_revision": self.revisions["qtest"],
                 "jira_configured": bool(self.settings.jira_base_url),
+                "jira_base_url": self.settings.jira_base_url,
                 "jira_connected": self.jira is not None,
-                "jira_auth_method": self.settings.jira_auth_method,
+                "jira_auth_method": self.jira.auth_method if self.jira is not None else self.settings.jira_auth_method,
                 "require_connection_sessions": self.settings.require_connection_sessions,
             }
 
@@ -247,9 +250,7 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
             revision = sessions.revisions["jira"]
             if candidate is None:
                 raise HTTPException(400, "Connect Jira in Supporting evidence before fetching stories.")
-            config = sessions.settings.model_copy(update={
-                "jira_email": candidate.email, "jira_token": candidate.token,
-            })
+            config = sessions.gateway_settings()
         try:
             artifacts = jira_stories(body.issue_keys, config, Extractor(config))
             files = []
@@ -470,17 +471,19 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
         revision = sessions.begin("jira")
         config = sessions.settings
         if not config.jira_base_url:
-            raise HTTPException(400, "Configure TIP_JIRA_BASE_URL on the backend first")
+            raise HTTPException(400, "Restart the backend to load the preconfigured Jira server.")
         if config.jira_api_version not in {"2", "3"}:
             raise HTTPException(400, "TIP_JIRA_API_VERSION must be 2 or 3")
-        if config.jira_auth_method == "basic" and not body.email:
-            raise HTTPException(400, "The configured Jira authentication method requires an account login name")
-        if config.jira_auth_method == "bearer" and body.email:
-            raise HTTPException(400, "The configured Jira authentication method uses a Bearer token without an account name")
-        auth = (body.email, body.token.get_secret_value()) if body.email else None
-        headers = {"Accept": "application/json"}
-        if auth is None:
-            headers["Authorization"] = f"Bearer {body.token.get_secret_value()}"
+        if body.auth_method and config.jira_auth_method not in {"auto", body.auth_method}:
+            raise HTTPException(400, "The requested Jira authentication method conflicts with the administrator configuration.")
+        config = config.model_copy(update={
+            "jira_email": body.email, "jira_token": body.token,
+            "jira_auth_method": body.auth_method or config.jira_auth_method,
+        })
+        try:
+            auth, headers = jira_request_auth(config)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
         try:
             with httpx.Client(timeout=30, follow_redirects=False, auth=auth, headers=headers) as client:
                 response = client.get(
@@ -491,9 +494,13 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
         except httpx.RequestError:
             raise HTTPException(502, "Could not reach the configured Jira server") from None
         if response.status_code != 200:
+            explanation = (
+                "Jira denied REST API access. Check this service account's token permissions and Jira access policy."
+                if response.status_code == 403
+                else "Verify the token and the configured authentication method."
+            )
             raise HTTPException(
-                502, f"Jira connection check returned HTTP {response.status_code}. "
-                "Verify the token and authentication method (email/API token or personal access token).",
+                502, f"Jira connection check returned HTTP {response.status_code}. {explanation}",
             )
         try:
             identity = response.json()
@@ -505,7 +512,7 @@ def connection_router(sessions: ConnectionSessions, on_qtest_disconnect=None) ->
             raise HTTPException(502, "Jira did not return an authenticated user")
         if identity.get("active") is False:
             raise HTTPException(403, "The Jira account is inactive. Credentials were not changed.")
-        sessions.verified("jira", body, revision)
+        sessions.verified("jira", body.model_copy(update={"auth_method": "basic" if auth is not None else "bearer"}), revision)
         return sessions.status()
 
     @router.delete("/{service}")

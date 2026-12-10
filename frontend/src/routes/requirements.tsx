@@ -34,7 +34,14 @@ import { Button } from '../components/ui/button'
 import { Input } from '../components/ui/input'
 import { Label } from '../components/ui/label'
 import { Select } from '../components/ui/select'
-import { ConfirmationDialog } from '../components/ui/dialog'
+import {
+  ConfirmationDialog,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '../components/ui/dialog'
 import { ErrorNotice } from '../components/ui/error-notice'
 import { formatBytes } from '../lib/utils'
 import {
@@ -67,7 +74,8 @@ type WizardOptions = Omit<
 >
 
 const initialOptions: WizardOptions = {
-  target_application: '',
+  target_application: 'Not selected (choose during qTest upload)',
+  defer_application: true,
   analysis_mode: 'INCREMENTAL',
   code_source: 'uploads',
   upload_kind: 'LOCAL_FILES',
@@ -75,7 +83,7 @@ const initialOptions: WizardOptions = {
 }
 
 const inputSteps = [
-  'Application and model',
+  'Model and scope',
   'Source and supporting evidence',
   'Review and generate',
 ]
@@ -86,8 +94,8 @@ const wizardSteps = [
 ]
 
 const stepDescriptions = [
-  'Enter your application, choose the analysis scope, and select a model.',
-  'Add source code, supporting documents, or both. Include guidance if you have a specific focus.',
+  'Choose the analysis scope and select a model.',
+  'Add source code, supporting documents, or both. Include optional instructions if you have a specific focus.',
   'Check your inputs and settings before generating the report.',
 ]
 
@@ -158,7 +166,7 @@ function WizardProgress({
               <span className="min-w-0 md:hidden">
                 {
                   [
-                    'Application',
+                    'Model',
                     'Evidence',
                     'Review',
                     'qTest',
@@ -339,6 +347,16 @@ export function AnalysisResults({
     qtestAvailable &&
     qtestTaskId === taskId
 
+  const uploadProjectId = !connections.isError && connections.data?.qtest_connected
+    ? connections.data.qtest_project_id : null
+  const uploadApplications = useQuery({
+    queryKey: ['qtest-upload-applications', uploadProjectId, connections.data?.qtest_connection_revision],
+    queryFn: ({ signal }) => requirementsApi.qtestApplications(uploadProjectId!, signal),
+    enabled: qtestStep && Boolean(uploadProjectId),
+    retry: false,
+    gcTime: 0,
+  })
+
   const openQtestStep = qtestAvailable
     ? () => setQtestTaskId(taskId)
     : undefined
@@ -418,9 +436,7 @@ export function AnalysisResults({
 
       {qtestStep && (
         <p className="page-description">
-          Step 4 of 4: optionally connect qTest,
-          and upload your reviewed requirements to
-          a new folder named after your Target application.
+          Step 4 of 4: optionally connect qTest and upload your reviewed requirements.
         </p>
       )}
 
@@ -478,8 +494,14 @@ export function AnalysisResults({
               <p>{task.data.message}</p>
             )}
 
+          <p className="text-sm font-medium">
+            Analysis: {task.data.metadata?.target_application ?? 'Requirements analysis'}
+          </p>
           <p className="break-all text-sm text-muted-foreground">
-            Task ID: {task.data.task_id}
+            Tracking reference: {task.data.task_id}
+          </p>
+          <p className="text-xs text-muted-foreground">
+            Use this reference to find the analysis in Tasks or when contacting support.
           </p>
 
           {running && (
@@ -629,6 +651,12 @@ export function AnalysisResults({
               canonical?.project
                 .projectName ?? task.data?.metadata?.target_application
             }
+            applicationDeferred={task.data?.metadata?.application_deferred === true}
+            applicationScope={`${uploadProjectId}:${connections.data?.qtest_connection_revision ?? ''}`}
+            applications={uploadApplications.data?.project_id === uploadProjectId ? uploadApplications.data.applications : []}
+            applicationsLoading={uploadApplications.isFetching}
+            applicationsError={uploadApplications.isError ? errorMessage(uploadApplications.error) : undefined}
+            onRefreshApplications={() => { void uploadApplications.refetch() }}
           />
         )}
     </div>
@@ -642,12 +670,18 @@ export function RequirementsPanel({
 }) {
   const [step, setStep] = useState(0)
   const [confirmGeneration, setConfirmGeneration] = useState(false)
+  const [sourceOpen, setSourceOpen] = useState(false)
+  const [sourceSelections, setSourceSelections] = useState({
+    uploads: true, repository: false, evidence: false, local: false,
+  })
 
   const stepHeading =
     useRef<HTMLHeadingElement>(null)
 
   const [options, setOptions] =
     useState(initialOptions)
+  const [temperatureInput, setTemperatureInput] = useState<string | null>(null)
+  const [temperatureInputMessage, setTemperatureInputMessage] = useState('')
 
   const [uploads, setUploads] =
     useState<Uploads>({
@@ -676,54 +710,6 @@ export function RequirementsPanel({
     queryFn: requirementsApi.connections,
     refetchInterval: 10000,
   })
-
-  const qtestProjectId =
-    !connections.isError &&
-    connections.data?.qtest_connected
-      ? connections.data.qtest_project_id
-      : null
-
-  const applications = useQuery({
-    queryKey: [
-      'qtest-applications',
-      qtestProjectId,
-      connections.data
-        ?.qtest_connection_revision,
-    ],
-    queryFn: ({ signal }) =>
-      requirementsApi.qtestApplications(
-        qtestProjectId!,
-        signal,
-      ),
-    enabled:
-      Boolean(qtestProjectId) &&
-      step === 0,
-    staleTime: 60_000,
-    gcTime: 0,
-    retry: false,
-    refetchOnWindowFocus: false,
-  })
-
-  const activeApplications =
-    qtestProjectId &&
-    !applications.isError &&
-    applications.data?.project_id ===
-      qtestProjectId
-      ? applications.data.applications
-      : []
-
-  const applicationSuggestions =
-    activeApplications
-      .filter((application) =>
-        application.label
-          .toLowerCase()
-          .includes(
-            options.target_application
-              .trim()
-              .toLowerCase(),
-          ),
-      )
-      .slice(0, 100)
 
   const models = useQuery({
     queryKey: ['model-profiles'],
@@ -774,11 +760,18 @@ export function RequirementsPanel({
     },
   })
 
-  const codeSource =
-    options.code_source
+  const activeUploads = {
+    code_files: sourceSelections.uploads ? uploads.code_files : [],
+    design_files: sourceSelections.evidence ? uploads.design_files : [],
+    requirements_files: sourceSelections.evidence ? uploads.requirements_files : [],
+    story_files: sourceSelections.evidence ? uploads.story_files : [],
+  }
+  const selectedFiles = Object.values(activeUploads).flat()
 
-  const selectedFiles =
-    Object.values(uploads).flat()
+  const supportingEvidenceFileCount =
+    activeUploads.design_files.length +
+    activeUploads.requirements_files.length +
+    activeUploads.story_files.length
 
   const selectedBytes =
     selectedFiles.reduce(
@@ -788,44 +781,36 @@ export function RequirementsPanel({
     )
 
   const needsDiagramRenderer =
-    codeSource !== 'uploads' ||
-    uploads.code_files.length > 0
+    sourceSelections.repository || sourceSelections.local ||
+    activeUploads.code_files.length > 0
 
   const diagramRendererMissing =
     config.data
       ?.diagram_renderer_configured ===
     false
 
-  const setCodeSource = (
-    value: AnalysisOptions['code_source'],
-  ) => {
-    setOptions((current) => ({
+  const selectSource = (key: keyof typeof sourceSelections, checked: boolean) => {
+    setSourceSelections((current) => ({
       ...current,
-      code_source: value,
-      selected_path: undefined,
-      repo_url: undefined,
-      branch: undefined,
-      local_path: undefined,
-      indexed_repo_id: undefined,
+      ...(checked && key !== 'evidence'
+        ? { uploads: false, repository: false, local: false }
+        : {}),
+      [key]: checked,
     }))
-
-    setUploads((current) => ({
-      ...current,
-      code_files: [],
-    }))
+    if (checked) setSourceOpen(true)
   }
 
   function validateStep(
     currentStep: number,
   ): string {
-    if (
-      currentStep === 0 &&
-      !options.target_application.trim()
-    ) {
-      return 'Enter the target application before continuing.'
-    }
-
     if (currentStep === 0) {
+      if (temperatureInputMessage && (
+        !temperatureInput || !selectedModel ||
+        Number(temperatureInput) < selectedModel.temperature_min ||
+        Number(temperatureInput) > selectedModel.temperature_max
+      )) {
+        return temperatureInputMessage
+      }
       if (
         !connections.data
           ?.gateway_connected
@@ -835,6 +820,14 @@ export function RequirementsPanel({
 
       if (!selectedModel) {
         return 'Select an administrator-configured model.'
+      }
+
+      if (
+        temperatureInput !== null &&
+        temperatureInput !== '' &&
+        !/^-?(?:\d+(?:\.\d)?|\.\d)$/.test(temperatureInput)
+      ) {
+        return 'Temperature must be a whole number or have at most one decimal place.'
       }
 
       if (
@@ -872,16 +865,18 @@ export function RequirementsPanel({
       return ''
     }
 
+    if ([sourceSelections.uploads, sourceSelections.repository, sourceSelections.local].filter(Boolean).length > 1) {
+      return 'Choose only one code source for analysis: Upload code, Git, or Server directory.'
+    }
+
     if (
-      options.selected_path &&
+      sourceSelections.repository && options.selected_path &&
       options.analysis_mode === 'FULL'
     ) {
       return 'Selected paths require INCREMENTAL or UNKNOWN scope.'
     }
 
-    if (
-      codeSource === 'repository'
-    ) {
+    if (sourceSelections.repository) {
       try {
         const url = new URL(
           options.repo_url ?? '',
@@ -900,18 +895,18 @@ export function RequirementsPanel({
     }
 
     if (
-      codeSource === 'local' &&
+      sourceSelections.local &&
       !options.local_path?.trim()
     ) {
       return 'Enter a server path inside the configured allowed root.'
     }
 
-    if (
-      codeSource === 'uploads' &&
-      !Object.values(uploads).some(
-        (files) => files.length,
-      )
-    ) {
+    const hasSourceCode =
+      (sourceSelections.uploads && activeUploads.code_files.length > 0) ||
+      (sourceSelections.repository && options.repo_url?.trim()) ||
+      (sourceSelections.local && options.local_path?.trim())
+
+    if (!hasSourceCode && !supportingEvidenceFileCount && !(sourceSelections.evidence && options.jira_issue_keys.length)) {
       return 'Provide source code, supporting evidence, or both.'
     }
 
@@ -928,7 +923,7 @@ export function RequirementsPanel({
 
     if (config.data) {
       const files =
-        Object.values(uploads).flat()
+        Object.values(activeUploads).flat()
 
       const totalBytes = files.reduce(
         (total, file) =>
@@ -959,9 +954,9 @@ export function RequirementsPanel({
         supportingLimit !== undefined
       ) {
         const oversized = [
-          ...uploads.design_files,
-          ...uploads.requirements_files,
-          ...uploads.story_files,
+          ...activeUploads.design_files,
+          ...activeUploads.requirements_files,
+          ...activeUploads.story_files,
         ].find(
           (file) =>
             file.size >
@@ -1007,6 +1002,9 @@ export function RequirementsPanel({
       if (error) {
         setStep(currentStep)
         setValidationError(error)
+        if (error.startsWith('Provide an authorized HTTPS repository URL')) {
+          setSourceOpen(true)
+        }
         return
       }
     }
@@ -1025,8 +1023,16 @@ export function RequirementsPanel({
     }
 
     submit.mutate({
-      options,
-      uploads,
+      options: {
+        ...options,
+        code_source: sourceSelections.repository ? 'repository' : sourceSelections.local ? 'local' : 'uploads',
+        selected_path: sourceSelections.repository ? options.selected_path : undefined,
+        repo_url: sourceSelections.repository ? options.repo_url : undefined,
+        branch: sourceSelections.repository ? options.branch : undefined,
+        local_path: sourceSelections.local ? options.local_path : undefined,
+        jira_issue_keys: sourceSelections.evidence ? options.jira_issue_keys : [],
+      },
+      uploads: activeUploads,
     })
   }
 
@@ -1192,180 +1198,12 @@ export function RequirementsPanel({
             submit.isSuccess ||
             fetchingEvidence
           }
-          className={`min-w-0 disabled:opacity-70 ${
-            step === 0
-              ? 'grid items-start gap-6 lg:grid-cols-2'
-              : 'space-y-6'
-          }`}
+          className="min-w-0 space-y-6 disabled:opacity-70"
         >
-          <div
-            hidden={step !== 0}
-            className="min-w-0"
-          >
-            <section
-              className="workflow-panel space-y-5"
-              aria-label="Application and analysis scope"
-            >
-              <h3 className="text-lg font-semibold">
-                Application and model
-              </h3>
-
-              <div className="space-y-4">
-                <div className="space-y-2">
-                  <Label htmlFor="application">
-                    Target application
-                  </Label>
-
-                  <div className="flex min-w-0 items-center gap-2">
-                    <Input
-                      id="application"
-                      required
-                      maxLength={200}
-                      value={
-                        options.target_application
-                      }
-                      className="min-w-0 flex-1"
-                      placeholder="Search or enter an application"
-                      aria-describedby="application-name-help"
-                      list={
-                        qtestProjectId
-                          ? 'qtest-applications'
-                          : undefined
-                      }
-                      onChange={(event) =>
-                        setOptions({
-                          ...options,
-                          target_application:
-                            event.target.value,
-                        })
-                      }
-                    />
-
-                    {qtestProjectId && (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="icon"
-                        className="shrink-0"
-                        title="Refresh qTest applications"
-                        aria-label="Refresh qTest applications"
-                        disabled={
-                          applications.isFetching
-                        }
-                        onClick={() => {
-                          void applications.refetch()
-                        }}
-                      >
-                        <RotateCcw
-                          className={`h-4 w-4 ${
-                            applications.isFetching
-                              ? 'animate-spin motion-reduce:animate-none'
-                              : ''
-                          }`}
-                          aria-hidden="true"
-                        />
-                      </Button>
-                    )}
-                  </div>
-
-                  <p id="application-name-help" className="text-xs text-muted-foreground">
-                    If you plan to upload to qTest, use the official application
-                    name that follows Fiserv naming standards.
-                  </p>
-
-                  {qtestProjectId && (
-                    <>
-                      <datalist id="qtest-applications">
-                        {applicationSuggestions.map(
-                          (application) => (
-                            <option
-                              key={
-                                application.label
-                              }
-                              value={
-                                application.label
-                              }
-                            />
-                          ),
-                        )}
-                      </datalist>
-
-                      {applications.isFetching ? (
-                        <p
-                          className="text-xs text-muted-foreground"
-                          role="status"
-                        >
-                          Loading qTest
-                          applications...
-                        </p>
-                      ) : applications.isError ? (
-                        <ErrorNotice title="Application names unavailable" variant="warning" details={errorMessage(applications.error)}>
-                          <p>You can still enter the official application name manually. Check qTest access or use the refresh button to try again.</p>
-                        </ErrorNotice>
-                      ) : (
-                        applications.isSuccess && (
-                          <p
-                            className="text-xs text-muted-foreground"
-                            role="status"
-                          >
-                            {
-                              activeApplications.length
-                            }{' '}
-                            active qTest
-                            application
-                            {activeApplications.length ===
-                            1
-                              ? ''
-                              : 's'}
-                          </p>
-                        )
-                      )}
-                    </>
-                  )}
-                </div>
-
-                <div className="space-y-2">
-                  <Label htmlFor="analysis-mode">
-                    Scope
-                  </Label>
-
-                  <Select
-                    id="analysis-mode"
-                    value={
-                      options.analysis_mode
-                    }
-                    onChange={(event) =>
-                      setOptions({
-                        ...options,
-                        analysis_mode:
-                          event.target
-                            .value as AnalysisOptions['analysis_mode'],
-                      })
-                    }
-                  >
-                    <option value="INCREMENTAL">
-                      Incremental: selected
-                      artifacts
-                    </option>
-
-                    <option value="FULL">
-                      Full: complete supplied
-                      scope
-                    </option>
-
-                    <option value="UNKNOWN">
-                      Unknown completeness
-                    </option>
-                  </Select>
-                </div>
-              </div>
-            </section>
-          </div>
-
           <section
             hidden={step !== 0}
-            className="workflow-panel space-y-5"
-            aria-label="Model settings"
+            className="workflow-panel min-w-0 space-y-3"
+            aria-label="Model and scope controls"
           >
             {models.isError && (
               <ErrorNotice title="Model profiles unavailable" details={errorMessage(models.error)}>
@@ -1380,11 +1218,8 @@ export function RequirementsPanel({
               </ErrorNotice>
             )}
 
-            <h3 className="text-lg font-semibold">
-              Model settings
-            </h3>
-
-            <div className="space-y-5">
+            <div className="space-y-3">
+              <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-2">
                 <Label htmlFor="analysis-model">
                   Model
@@ -1395,7 +1230,9 @@ export function RequirementsPanel({
                   value={
                     options.model ?? ''
                   }
-                  onChange={(event) =>
+                  onChange={(event) => {
+                    setTemperatureInput(null)
+                    setTemperatureInputMessage('')
                     setOptions({
                       ...options,
                       model:
@@ -1407,7 +1244,7 @@ export function RequirementsPanel({
                       allow_unverified_parameters:
                         undefined,
                     })
-                  }
+                  }}
                 >
                   <option value="">
                     Select a model
@@ -1424,6 +1261,22 @@ export function RequirementsPanel({
                     ),
                   )}
                 </Select>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="analysis-mode">Scope</Label>
+                <Select
+                  id="analysis-mode"
+                  value={options.analysis_mode}
+                  onChange={(event) => setOptions({
+                    ...options,
+                    analysis_mode: event.target.value as AnalysisOptions['analysis_mode'],
+                  })}
+                >
+                  <option value="INCREMENTAL">Incremental: selected artifacts</option>
+                  <option value="FULL">Full: complete supplied scope</option>
+                  <option value="UNKNOWN">Unknown completeness</option>
+                </Select>
+              </div>
               </div>
 
               {models.data?.length === 0 && (
@@ -1489,40 +1342,74 @@ export function RequirementsPanel({
                       !selectedModel ||
                       !temperatureEnabled
                     }
-                    aria-describedby="temperature-capability"
+                    aria-describedby={temperatureInputMessage ? 'temperature-capability temperature-input-message' : 'temperature-capability'}
+                    aria-invalid={Boolean(temperatureInputMessage) && (
+                      !temperatureInput || !selectedModel ||
+                      Number(temperatureInput) < selectedModel.temperature_min ||
+                      Number(temperatureInput) > selectedModel.temperature_max
+                    )}
                     value={
-                      options.temperature ??
-                      modelDefaults
-                        ?.temperature ??
+                      temperatureInput ??
                       ''
                     }
-                    placeholder="Gateway default"
-                    onChange={(event) =>
+                    placeholder={modelDefaults?.temperature === undefined
+                      ? 'Gateway default' : `Default: ${modelDefaults.temperature}`}
+                    onChange={(event) => {
+                      const value = event.target.value
+                      if (value !== '' && !/^-?(?:\d+(?:\.\d)?|\.\d)$/.test(value)) {
+                        setTemperatureInputMessage('Temperature must have at most one decimal place. Extra input was not accepted.')
+                        return
+                      }
+                      if (value !== '' && selectedModel) {
+                        const numericValue = Number(value)
+                        const { temperature_min: min, temperature_max: max } = selectedModel
+                        const rangeMessage = `Temperature must be between ${min} and ${max}.`
+                        if (numericValue > max || numericValue < min) {
+                          const first = Math.ceil(min * 10)
+                          const last = Math.floor(max * 10)
+                          const validPrefix = numericValue >= 0 && !value.includes('.') &&
+                            Array.from({ length: Math.max(0, last - first + 1) }, (_, index) => (first + index) / 10).some(
+                              (candidate) => candidate >= min && candidate <= max &&
+                                candidate.toFixed(1).startsWith(value),
+                            )
+                          setTemperatureInputMessage(validPrefix ? rangeMessage : `${rangeMessage} Entry not accepted.`)
+                          if (!validPrefix) return
+                        } else {
+                          setTemperatureInputMessage('')
+                        }
+                      } else {
+                        setTemperatureInputMessage('')
+                      }
+                      setTemperatureInput(value)
                       setOptions({
                         ...options,
                         temperature:
-                          event.target
-                            .value === ''
+                          value === ''
                             ? undefined
                             : event.target
                                 .valueAsNumber,
                       })
-                    }
+                    }}
                   />
 
                   <p
                     id="temperature-capability"
-                    className="text-sm text-muted-foreground"
+                    className="text-xs text-muted-foreground"
                   >
                     {!selectedModel
                       ? 'Select a model to configure temperature.'
                       : temperatureEnabled
-                        ? `Editable range: ${selectedModel.temperature_min} to ${selectedModel.temperature_max}. Default: ${
+                        ? `Use at most one decimal place. Range: ${selectedModel.temperature_min} to ${selectedModel.temperature_max}. Default: ${
                             modelDefaults?.temperature ??
                             'Gateway default'
                           }.`
                         : 'This model profile does not expose temperature. Enable Manually edit temperature below to enter a value.'}
                   </p>
+                  {temperatureInputMessage && (
+                    <p id="temperature-input-message" role="status" className="text-xs text-destructive">
+                      {temperatureInputMessage}
+                    </p>
+                  )}
                 </div>
 
                 <div className="space-y-2">
@@ -1569,7 +1456,7 @@ export function RequirementsPanel({
                   />
 
                   {selectedModel && (
-                    <p className="text-sm text-muted-foreground">
+                    <p className="text-xs text-muted-foreground">
                       Enter a whole number
                       between 1 and{' '}
                       {selectedModel.output_token_reserve.toLocaleString()}
@@ -1579,7 +1466,7 @@ export function RequirementsPanel({
                 </div>
               </div>
 
-              <div className="rounded-lg border p-4">
+              <div className="rounded-lg border p-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <label className="flex items-center gap-2 text-sm font-medium">
                     <input
@@ -1592,7 +1479,11 @@ export function RequirementsPanel({
                         manualOverrides
                       }
                       aria-describedby="manual-parameters-status"
-                      onChange={(event) =>
+                      onChange={(event) => {
+                        if (!event.target.checked && !selectedModel?.supports_temperature) {
+                          setTemperatureInput(null)
+                          setTemperatureInputMessage('')
+                        }
                         setOptions({
                           ...options,
                           allow_unverified_parameters:
@@ -1607,7 +1498,7 @@ export function RequirementsPanel({
                               ? options.temperature
                               : undefined,
                         })
-                      }
+                      }}
                     />
 
                     Manually edit
@@ -1624,6 +1515,8 @@ export function RequirementsPanel({
                     title="Reset model settings"
                     aria-label="Reset model settings"
                     onClick={() => {
+                      setTemperatureInput(null)
+                      setTemperatureInputMessage('')
                       setOptions({
                         ...options,
                         temperature:
@@ -1646,41 +1539,28 @@ export function RequirementsPanel({
 
                 <p
                   id="manual-parameters-status"
-                  className="mt-2 text-sm text-muted-foreground"
+                  className="mt-1 text-xs text-muted-foreground"
                 >
-                  Use only when your AI Gateway supports temperature
-                  for a model whose profile does not expose it.
+                  Use only if your gateway supports temperature for this model.
                 </p>
               </div>
 
               {selectedModel && (
                 <div
                   role="note"
-                  className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950"
+                  className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950"
                 >
                   <p className="font-semibold">
-                    Verify parameter values
-                    before continuing
+                    Verify parameter values before continuing
                   </p>
 
                   <p className="mt-1">
-                    Make sure temperature and
-                    maximum output tokens are
-                    supported by the selected
-                    model and AI Gateway
-                    configuration. Unsupported
-                    values may cause the
-                    analysis request to be
-                    rejected.
+                    Confirm temperature and output tokens are supported by your model and gateway.
                   </p>
 
                   {manualOverrides && (
-                    <p className="mt-2 font-medium">
-                      Manual temperature
-                      editing is enabled. TIP
-                      cannot verify that the
-                      selected model supports
-                      the value you enter.
+                    <p className="mt-1 font-medium">
+                      Manual temperature support is unverified.
                     </p>
                   )}
                 </div>
@@ -1692,41 +1572,60 @@ export function RequirementsPanel({
             hidden={step !== 1}
             className="min-w-0 space-y-6"
           >
-            <div className="grid items-start gap-6 lg:grid-cols-1">
-              <section
-                aria-label="Source code and supporting evidence"
-                className="workflow-panel space-y-5"
-              >
-                <h3 className="text-xl font-semibold">
-                  Source code and supporting evidence
-                </h3>
-
-                {/* SOURCE CODE SECTION */}
-                <div className="rounded-lg border border-secondary bg-white overflow-hidden">
-                  <div className="border-b border-secondary p-4">
+            <section
+              aria-label="Source"
+              className="workflow-panel space-y-5"
+            >
+              <h3 className="text-lg font-semibold">Source</h3>
+              <fieldset className="space-y-2">
+                <legend className="text-sm font-semibold">Select source</legend>
+                {([
+                  { key: 'uploads', label: 'Upload code' },
+                  { key: 'repository', label: 'Git' },
+                  { key: 'evidence', label: 'Supporting evidence' },
+                ] as const).map(({ key, label }) => (
+                  <label key={key} className="flex items-center gap-2 text-sm">
+                    <input type="checkbox" checked={sourceSelections[key]}
+                      onChange={(event) => selectSource(key, event.target.checked)} />
+                    {label}
+                  </label>
+                ))}
+              </fieldset>
+              {config.data?.server_directories_enabled && (
+                <fieldset className="space-y-2">
+                  <legend className="text-sm font-semibold">Additional source</legend>
+                  <label className="flex items-center gap-2 text-sm">
+                    <input type="checkbox" checked={sourceSelections.local}
+                      onChange={(event) => selectSource('local', event.target.checked)} />
+                    Server directory
+                  </label>
+                </fieldset>
+              )}
+              <p className="text-xs text-muted-foreground">Choose one code source, supporting evidence, or both. Switching code sources retains your selections.</p>
+              <Button type="button" variant="outline" onClick={() => setSourceOpen(true)}>Configure selected sources</Button>
+              <Dialog open={sourceOpen} onOpenChange={setSourceOpen}>
+                <DialogContent className="flex max-h-[90dvh] max-w-[96rem] flex-col overflow-hidden p-0">
+                  <DialogHeader className="mb-0 shrink-0 px-6 pb-4 pt-6">
+                    <DialogTitle>Configure sources</DialogTitle>
+                    <DialogDescription>Enter details for the selected sources.</DialogDescription>
+                  </DialogHeader>
+                  <div className={`grid min-h-0 min-w-0 flex-1 auto-rows-max items-stretch gap-4 overflow-y-auto px-6 pb-4 ${
+                    sourceSelections.evidence && (sourceSelections.uploads || sourceSelections.repository || sourceSelections.local)
+                      ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'
+                  }`}>
+                {(sourceSelections.uploads || sourceSelections.repository || sourceSelections.local) && (
+                <section
+                  aria-label="Source inputs"
+                  className="flex min-w-0 flex-col overflow-hidden rounded-lg border border-secondary bg-white"
+                >
+                  <div className="border-b border-secondary p-4 bg-gray-50">
+                    <h4 className="text-sm font-semibold text-foreground">
+                      Source
+                    </h4>
+                  </div>
+                  <div className="flex-1 p-4">
                     <div className="space-y-3">
-                      <div className="space-y-2">
-                        <Label htmlFor="code-source-select" className="text-sm font-semibold text-foreground">Select source</Label>
-                        <Select
-                          id="code-source-select"
-                          value={codeSource}
-                          onChange={(event) =>
-                            setCodeSource(
-                              event.target
-                                .value as AnalysisOptions['code_source'],
-                            )
-                          }
-                          className="w-full h-9 text-sm border border-input rounded-md bg-background px-3 py-2 text-foreground hover:border-primary/50 focus:border-primary focus:ring-2 focus:ring-primary/20"
-                        >
-                          <option value="uploads">Upload code</option>
-                          <option value="repository">Git repository</option>
-                          {config.data?.server_directories_enabled && (
-                            <option value="local">Server directory</option>
-                          )}
-                        </Select>
-                      </div>
-
-                      {codeSource === 'uploads' && (
+                      {sourceSelections.uploads && (
                         <div className="space-y-3 border-t border-border pt-3">
                           <div className="text-xs font-semibold text-foreground/80">Upload type</div>
                           <div className="flex flex-col gap-2" role="group" aria-label="Upload type">
@@ -1783,9 +1682,12 @@ export function RequirementsPanel({
                               accept={options.upload_kind === 'ARCHIVE' ? '.zip' : undefined}
                               folder={options.upload_kind === 'LOCAL_FOLDER'}
                               files={uploads.code_files}
-                              onChange={(files) =>
-                                setUploads({ ...uploads, code_files: files })
-                              }
+                              onChange={(files) => {
+                                setUploads((current) => ({
+                                  ...current,
+                                  code_files: files,
+                                }))
+                              }}
                             />
                           </div>
 
@@ -1802,21 +1704,31 @@ export function RequirementsPanel({
                         </div>
                       )}
 
-                      {codeSource === 'repository' && (
+                      {sourceSelections.repository && (
                         <div className="space-y-3 border-t border-border pt-3">
                           <div className="space-y-2">
-                            <Label htmlFor="repo-url" className="text-xs font-semibold text-foreground/80">Repository URL</Label>
+                            <Label htmlFor="repo-url" className="text-xs font-semibold text-foreground/80">Repository URL (required)</Label>
                             <Input
                               id="repo-url"
                               type="url"
-                              required
                               placeholder="https://github.com/owner/repository.git"
+                              aria-required="true"
+                              aria-invalid={validationError.startsWith('Provide an authorized HTTPS repository URL') || undefined}
+                              aria-describedby={validationError.startsWith('Provide an authorized HTTPS repository URL') ? 'repo-url-error' : undefined}
                               value={options.repo_url ?? ''}
                               className="h-9 text-sm border border-input rounded-md bg-background px-3 py-2 text-foreground placeholder:text-muted-foreground hover:border-primary/50 focus:border-primary focus:ring-2 focus:ring-primary/20"
-                              onChange={(event) =>
+                              onChange={(event) => {
                                 setOptions({ ...options, repo_url: event.target.value })
-                              }
+                                if (validationError.startsWith('Provide an authorized HTTPS repository URL')) {
+                                  setValidationError('')
+                                }
+                              }}
                             />
+                            {validationError.startsWith('Provide an authorized HTTPS repository URL') && (
+                              <p id="repo-url-error" role="alert" className="text-sm text-destructive">
+                                {validationError}
+                              </p>
+                            )}
                           </div>
                           <div className="space-y-2">
                             <Label htmlFor="repo-branch" className="text-xs font-semibold text-foreground/80">Branch (optional)</Label>
@@ -1844,12 +1756,11 @@ export function RequirementsPanel({
                         </div>
                       )}
 
-                      {codeSource === 'local' && (
+                      {sourceSelections.local && (
                         <div className="space-y-2 border-t border-border pt-3">
                           <Label htmlFor="server-path" className="text-xs font-semibold text-foreground/80">Server directory path</Label>
                           <Input
                             id="server-path"
-                            required
                             value={options.local_path ?? ''}
                             className="h-9 text-sm border border-input rounded-md bg-background px-3 py-2 text-foreground placeholder:text-muted-foreground hover:border-primary/50 focus:border-primary focus:ring-2 focus:ring-primary/20"
                             onChange={(event) =>
@@ -1860,71 +1771,85 @@ export function RequirementsPanel({
                       )}
                     </div>
                   </div>
-                </div>
+                </section>
+                )}
+                {sourceSelections.evidence && (
+                  <section
+                    aria-label="Supporting evidence"
+                    className="flex min-w-0 flex-col overflow-hidden rounded-lg border border-primary/20 bg-white"
+                  >
+                    <div className="border-b border-primary/10 bg-primary/5 p-4">
+                      <h4 className="text-sm font-semibold text-foreground">
+                        Supporting evidence
+                      </h4>
+                    </div>
+                    <div className="space-y-4 p-4">
+                      <p className="text-sm leading-6 text-muted-foreground">
+                        Add design documents, requirements, or Jira stories.
+                      </p>
+                      {supportingEvidenceFileCount > 0 && (
+                        <p className="text-xs text-muted-foreground">
+                          {supportingEvidenceFileCount} supporting{' '}
+                          {supportingEvidenceFileCount === 1 ? 'file' : 'files'}{' '}
+                          added.
+                        </p>
+                      )}
+                      <SupportingEvidence
+                        uploads={uploads}
+                        onChange={setUploads}
+                        onBusyChange={setFetchingEvidence}
+                        maxFileBytes={config.data?.max_supporting_file_bytes}
+                      />
+                    </div>
+                  </section>
+                )}
+                  </div>
+                  <div className="flex shrink-0 justify-end border-t px-6 py-4">
+                    <Button type="button" onClick={() => setSourceOpen(false)}>Done</Button>
+                  </div>
+                </DialogContent>
+              </Dialog>
+                  <section
+                    aria-label="Additional instructions"
+                    className="workflow-panel space-y-4"
+                  >
+                    <h3 className="text-lg font-semibold">
+                      Additional instructions
+                    </h3>
 
-                {/* SUPPORTING EVIDENCE SECTION - Integrated */}
-                <SupportingEvidence
-                  uploads={uploads}
-                  onChange={setUploads}
-                  onBusyChange={
-                    setFetchingEvidence
-                  }
-                  maxFileBytes={
-                    config.data
-                      ?.max_supporting_file_bytes
-                  }
-                />
-              </section>
-            </div>
+                    <div className="space-y-3">
+                      <div className="space-y-1">
+                        <Label htmlFor="analysis-focus">
+                          What should TIP focus on?
+                        </Label>
+                        <p id="analysis-focus-help" className="text-xs text-muted-foreground">
+                          Add any extra context or priorities for this analysis. Leave blank to use TIP's standard prompt.
+                        </p>
+                      </div>
+                      <textarea
+                        id="analysis-focus"
+                        maxLength={2000}
+                        rows={3}
+                        aria-describedby="analysis-focus-help analysis-focus-count"
+                        placeholder="Example: Prioritize payment validation and error handling."
+                        className="w-full resize-y rounded-md border border-input bg-background p-3 text-sm"
+                        value={options.focus ?? ''}
+                        onChange={(event) =>
+                          setOptions({
+                            ...options,
+                            focus: event.target.value || undefined,
+                          })
+                        }
+                      />
 
-            <section
-              aria-label="Analysis guidance"
-              className="workflow-panel"
-            >
-              <div className="space-y-3">
-                <Label htmlFor="analysis-focus">
-                  Enter your prompt to guide
-                  the analysis process
-                </Label>
-
-                <textarea
-                  id="analysis-focus"
-                  maxLength={2000}
-                  rows={4}
-                  aria-describedby="analysis-focus-help analysis-focus-count"
-                  placeholder="For example: focus on validation rules, error handling, and audit requirements."
-                  className="w-full resize-y rounded-md border border-input bg-background p-3 text-sm"
-                  value={
-                    options.focus ?? ''
-                  }
-                  onChange={(event) =>
-                    setOptions({
-                      ...options,
-                      focus:
-                        event.target.value ||
-                        undefined,
-                    })
-                  }
-                />
-
-                <div className="flex flex-wrap items-start justify-between gap-2 text-xs text-muted-foreground">
-                  <p id="analysis-focus-help">
-                    A default prompt is already
-                    provided. Add optional
-                    instructions to guide the
-                    LLM. All supplied evidence
-                    will still be analyzed.
-                  </p>
-
-                  <p id="analysis-focus-count">
-                    {(options.focus ?? '')
-                      .length}{' '}
-                    / 2,000 characters
-                  </p>
-                </div>
-              </div>
+                      <div className="flex justify-end text-xs text-muted-foreground">
+                        <p id="analysis-focus-count">
+                          {(options.focus ?? '').length} / 2,000 characters
+                        </p>
+                      </div>
+                    </div>
+                  </section>
             </section>
-
           </div>
 
           <section
@@ -1932,18 +1857,6 @@ export function RequirementsPanel({
             className="workflow-panel space-y-5"
           >
             <dl className="grid gap-x-6 gap-y-4 text-sm sm:grid-cols-2 [&_dd]:mt-1 [&_dd]:font-medium">
-              <div>
-                <dt className="text-sm text-muted-foreground">
-                  Target application
-                </dt>
-
-                <dd className="break-words">
-                  {
-                    options.target_application
-                  }
-                </dd>
-              </div>
-
               <div>
                 <dt className="text-sm text-muted-foreground">
                   Scope
@@ -1960,9 +1873,9 @@ export function RequirementsPanel({
                 </dt>
 
                 <dd className="break-all">
-                  {options.repo_url ||
-                    options.local_path ||
-                    options.upload_kind}
+                  {sourceSelections.repository ? options.repo_url :
+                    sourceSelections.local ? options.local_path :
+                    activeUploads.code_files.length ? options.upload_kind : 'Supporting evidence only'}
                 </dd>
               </div>
 
@@ -1972,7 +1885,7 @@ export function RequirementsPanel({
                 </dt>
 
                 <dd className="break-all">
-                  {options.selected_path ||
+                  {(sourceSelections.repository && options.selected_path) ||
                     'Not supplied'}
                 </dd>
               </div>
@@ -1983,7 +1896,7 @@ export function RequirementsPanel({
                 </dt>
 
                 <dd>
-                  {options.branch ||
+                  {(sourceSelections.repository && options.branch) ||
                     'Default'}
                 </dd>
               </div>
@@ -2055,7 +1968,7 @@ export function RequirementsPanel({
 
             <div className="grid gap-4 sm:grid-cols-2">
               {Object.entries(
-                uploads,
+                activeUploads,
               ).map(
                 ([group, files]) => (
                   <div
@@ -2066,7 +1979,7 @@ export function RequirementsPanel({
                       {
                         {
                           code_files:
-                            'Source code',
+                            'Source',
                           design_files:
                             'Design documents',
                           requirements_files:
@@ -2100,19 +2013,11 @@ export function RequirementsPanel({
             </div>
 
             <p
-              className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950"
+              className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-950"
               role="note"
             >
-              Generate requirements creates a
-              report and downloadable artifacts.
-              After submission, this run&apos;s
-              inputs are locked and its input
-              steps cannot be revisited. After
-              generation, Step 4 optionally
-              uploads the reviewed report to
-              qTest. Results remain available
-              from Tasks; use New analysis for
-              input changes.
+              Inputs lock after submission. Results remain in Tasks; qTest
+              upload is optional.
             </p>
           </section>
 
@@ -2182,6 +2087,7 @@ export function RequirementsPanel({
         onOpenChange={setConfirmGeneration}
         title="Generate requirements?"
         description="The inputs for this run will be locked and you cannot revisit steps 1-3. After generation, you can optionally upload to qTest in step 4, reopen results from Tasks, or start a new analysis."
+        descriptionClassName="text-xs"
         confirmLabel="Generate requirements"
         onConfirm={(event) => onSubmit(event, true)}
       />

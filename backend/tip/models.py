@@ -343,8 +343,12 @@ class GenerationOptions(StrictModel):
         }) | ({"allow_unverified_parameters": True} if self.allow_unverified_parameters else {})
 
 
+APPLICATION_PENDING = "Not selected (choose during qTest upload)"
+
+
 class AnalysisOptions(GenerationOptions):
     target_application: str = Field(min_length=1, max_length=200)
+    defer_application: bool = Field(default=False, strict=True)
     memory_project_id: str | None = Field(default=None, min_length=1, max_length=200)
     analysis_mode: Literal["FULL", "INCREMENTAL", "UNKNOWN"] = "INCREMENTAL"
     code_source: Literal["uploads", "repository", "local", "indexed"] = "uploads"
@@ -361,6 +365,8 @@ class AnalysisOptions(GenerationOptions):
 
     @model_validator(mode="after")
     def source_selection(self):
+        if self.defer_application and self.target_application != APPLICATION_PENDING:
+            raise ValueError("A deferred application must use the pending application marker")
         if self.code_source == "repository" and not self.repo_url:
             raise ValueError("repo_url is required")
         if self.code_source == "local" and not self.local_path:

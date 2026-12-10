@@ -20,7 +20,7 @@ from starlette.datastructures import UploadFile
 
 from .config import Settings
 from .connections import ConnectionSessions, connection_router
-from .qtest import QTestError, ensure_application_upload_module, qtest_requirement_url, upload_requirements, validate_qtest_upload, workbook_requirements
+from .qtest import QTestError, _server_key, ensure_application_upload_module, list_qtest_applications, qtest_requirement_url, upload_requirements, validate_qtest_upload, workbook_requirements
 from .qtest_browser import QTestBrowser
 from .qtest_logging import QTestAudit
 from .documents import mermaid_renderer_configured, mermaid_renderer_issue
@@ -68,6 +68,7 @@ class QTestUploadRequest(BaseModel):
     module_id: int | None = Field(default=None, strict=True, gt=0)
     confirmed: bool = False
     field_mapping: dict | None = None
+    application: str | None = Field(default=None, min_length=1, max_length=500)
     preserve_unmapped: bool = Field(default=False, strict=True)
     allow_project_defaults: bool = Field(default=False, strict=True)
     allow_observed_fields: bool = Field(default=False, strict=True)
@@ -187,7 +188,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "gateway_configured": bool(config.gateway_url),
                 "gateway_auth_configured": sessions.gateway is not None if config.require_connection_sessions else config.gateway_auth_configured,
                 "rag_configured": bool(config.rag_base_url),
-                "jira_configured": bool(config.jira_base_url and config.jira_token.get_secret_value()),
+                "jira_configured": sessions.status()["jira_connected"] or bool(config.jira_base_url and config.jira_token.get_secret_value()),
                 "diagram_renderer_configured": mermaid_renderer_configured(),
                 "diagram_renderer_issue": mermaid_renderer_issue(),
             },
@@ -218,7 +219,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "semantic_search": config.embedding_provider == "sentence_transformers",
             "diagram_renderer_configured": mermaid_renderer_configured(),
             "diagram_renderer_issue": mermaid_renderer_issue(),
-            "jira_configured": bool(config.jira_base_url),
+            "jira_configured": sessions.status()["jira_configured"],
             "server_directories_enabled": config.local_source_root is not None,
             "max_upload_bytes": config.max_upload_bytes,
             "max_extracted_bytes": config.max_extracted_bytes,
@@ -355,6 +356,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
             response = submit(
                 {"kind": "analysis", "target_application": options.target_application,
+                 "application_deferred": options.defer_application,
                  "mode": options.analysis_mode},
                 lambda task_id: manager.analyze(
                     task_id, options, uploads,
@@ -407,6 +409,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if task["status"] != "success" or payload is None or workbook is None:
             raise HTTPException(409, "The generated qTest workbook is not ready")
         try:
+            if task.get("metadata", {}).get("application_deferred"):
+                raise QTestError("Select an application in the qTest upload step before importing this report.")
             destination = sessions.qtest_destination(body.project_id)
             revision = sessions.revisions["qtest"]
 
@@ -438,6 +442,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if workbook is None:
                 raise HTTPException(409, "The generated qTest XLSX workbook is not ready")
             records = workbook_requirements(workbook, canonical["requirements"])
+            deferred_application = bool(task.get("metadata", {}).get("application_deferred"))
+            if deferred_application and body.application is None:
+                raise QTestError("Select a qTest application before uploading this report.")
+            identity = (task_id, _server_key(config.qtest_base_url), body.project_id)
+            original_applications = {
+                value.strip()
+                for record in records
+                for label, value in record["qtest_fields"].items()
+                if label.strip().casefold() == "application"
+            }
+            if len(original_applications) != 1:
+                raise QTestError("The report must have one application before uploading.")
+            application = next(iter(original_applications))
+            if body.application is not None:
+                application = body.application.strip()
+                if not application:
+                    raise ValueError("Select an application before uploading.")
             upload_options = {
                 **({"field_mapping": body.field_mapping} if body.field_mapping is not None else {}),
                 **({"preserve_unmapped": True} if body.preserve_unmapped else {}),
@@ -446,8 +467,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 **({"omit_unmapped": True} if body.omit_unmapped else {}),
             }
             validate_qtest_upload(config.qtest_base_url, body.project_id, records, **upload_options)
+            with sessions.lock:
+                token, _ = sessions.qtest_destination(body.project_id)
+                if body.application is not None:
+                    catalog = list_qtest_applications(config.qtest_base_url, body.project_id, token, audit=qtest_audit)
+                    if not any(item["label"] == application and item["value"] is not None for item in catalog["applications"]):
+                        raise QTestError("Select an unambiguous active application from this qTest project. No requirements were uploaded.")
+                with store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    saved = db.execute(
+                        "SELECT application_name FROM qtest_upload_applications WHERE task_id=? AND server=? AND project_id=?",
+                        identity,
+                    ).fetchone()
+                    history = db.execute(
+                        "SELECT 1 FROM qtest_uploads WHERE task_id=? AND server=? AND project_id=? LIMIT 1",
+                        identity,
+                    ).fetchone()
+                    if saved and saved["application_name"] != application:
+                        raise QTestError("This report already has a different qTest application. Retry with the original selection.")
+                    if not saved and history and original_applications != {application}:
+                        raise QTestError("This report has existing uploads with a different application. No requirements were uploaded.")
+                    db.execute(
+                        "INSERT INTO qtest_upload_applications VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                        (*identity, application),
+                    )
+            for record in records:
+                for label in record["qtest_fields"]:
+                    if label.strip().casefold() == "application":
+                        record["qtest_fields"][label] = application
             project = canonical.get("project")
-            application_name = project.get("projectName") if isinstance(project, dict) else None
+            application_name = (application if deferred_application else
+                                project.get("projectName") if isinstance(project, dict) else None)
             with sessions.lock:
                 token, _ = sessions.qtest_destination(body.project_id)
                 current = sessions.qtest

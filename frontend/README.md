@@ -54,19 +54,25 @@ It stays disabled until Gateway verification succeeds.
 
 ### Requirements Wizard
 
-1. **Application and model**: enter the application, select scope and model, and
-   optionally adjust supported model parameters. When planning a qTest upload, use
-   the official application name that follows Fiserv naming standards, as noted
-   beneath Target application. Temperature accepts decimal values
-   and shows the effective configured default. Unverified models retain Gateway
+1. **Model and scope**: select scope and model, and
+   optionally adjust supported model parameters. User-entered temperature values must be whole
+   numbers or have at most one decimal place and stay within the model's range;
+   out-of-range entries are rejected or marked while being completed.
+   The configured default is shown as a placeholder and remains unchanged unless
+   edited. Unverified models retain Gateway
    defaults unless the user explicitly enables a manual override. There is no Back
    button or draft-memory project field on this step.
-2. **Source and supporting evidence**: upload files, a folder, a ZIP archive, or
-   use an authorized repository. Add design documents and existing requirements.
-   Jira stories offer **Local upload** for JSON/TXT/MD or **Jira account** for
-   authenticated fetching by issue key in a modal. Switching modes or closing the
-   modal retains selected files. Both input panels have equal desktop widths and
-   display their purpose. Optional guidance adds to the existing default prompt.
+2. **Source and supporting evidence**: use the checkboxes to open a centered
+   configuration dialog for uploaded code, Git, and supporting evidence.
+   When both are selected, the source and evidence panels share equal width on
+   wide screens and stack on smaller screens. The dialog's content scrolls
+   independently so the Done button remains visible.
+   Choose either uploaded code or Git, optionally with supporting evidence;
+   supporting evidence can also be used alone. Selecting a different code source
+   switches the active choice while retaining entered details. An enabled
+   server directory remains available as a code source. The dialog retains
+   selected files when closed. Jira stories support local files or authenticated
+   fetching by issue key. Optional guidance adds to the existing default prompt.
    Shared upload limits, the combined selection count, and the processing budget
    appear once beside the Step 2 description on desktop and below it on smaller
    screens. The limits apply across both upload sections and remain visible for
@@ -79,7 +85,14 @@ It stays disabled until Gateway verification succeeds.
 4. **Upload to qTest (optional)**: this step stays disabled until generation
    succeeds. Open it from the progress navigation or **Continue to qTest upload**.
    The dedicated step contains connection, report review, and upload controls,
-   without a second yes/no prompt. Back to generated files returns to downloads.
+   without a second yes/no prompt. Select an active, unambiguous Application
+   from the connected qTest project before reviewing and uploading; it is
+   assigned to each uploaded requirement and names the new qTest folder. Reports
+   generated before selecting an application explicitly show it as not selected;
+   the downloaded workbook is not modified. Previously generated reports retain
+   their existing folder naming. Retries must use the same selected Application.
+   Back to generated files
+   returns to downloads.
 
 The file-count and combined-byte allowances apply to source uploads and supporting
 evidence together, not separately to each panel. Supporting evidence also has a
@@ -89,8 +102,8 @@ have a decoded-character ceiling, ZIP entries are limited per archive, and sourc
 ZIP files share a processed-file allowance and an uploaded/expanded-content budget.
 All displayed values come from backend configuration.
 
-The application and model controls share a two-column desktop layout. On mobile
-they stack. Only Step 1 uses a sticky action row; evidence and review actions stay
+The scope and model controls share one panel; model and scope
+appear side by side on wider screens and stack on mobile. Only Step 1 uses a sticky action row; evidence and review actions stay
 in normal flow so they cannot cover input fields.
 
 ### Service Connections
@@ -108,8 +121,15 @@ in normal flow so they cannot cover input fields.
   are cleared when the backend reports disconnection. Reloading the browser
   clears the visible copies without retrieving secrets from the backend.
 - **Jira** authentication is in a popup opened from supporting evidence, not on the dashboard.
-  The backend must have `TIP_JIRA_BASE_URL` configured. Basic and Bearer/PAT
-  behavior follows the backend's configured authentication mode.
+  The backend preconfigures `https://enterprise-jira.onefiserv.net` with API v2
+  and Bearer authentication. The popup displays the server as read-only text
+  and asks only for **Jira service-account name** and **Jira bearer token**.
+  Supplying an account name does not switch the Bearer token to Basic auth.
+  An explicit administrator Basic configuration remains supported.
+  Verification and story fetching use the same authentication mode. Reconnect
+  after a backend restart; no tokens are saved in browser storage or
+  configuration files. A Jira HTTP 403 remains an error requiring token/account
+  REST API permissions or access-policy checks, not a successful connection.
 - **qTest** is optional in wizard Step 4 after successful generation. Connect the
   project and confirm report review before uploading. Each new report creates a
   fresh folder directly under qTest Requirements, using the exact saved
@@ -121,8 +141,8 @@ in normal flow so they cannot cover input fields.
   Connecting alone never creates a folder or uploads requirements.
   Pending connection/project edits block upload.
 
-The qTest results workspace shows **Connection** and **Report review** side by
-side on desktop and stacked on mobile. Connection controls remain visible without
+The qTest results workspace combines **Connection** and **Report review** in one
+panel. Connection controls remain visible without
 an expandable disclosure. Upload feedback shows the outcome with
 a status icon and links confirmed requirements to their qTest records. Failure
 and partial-upload warnings remain visible. Backend duplicate tracking is unchanged.

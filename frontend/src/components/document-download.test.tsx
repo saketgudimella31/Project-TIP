@@ -23,6 +23,7 @@ vi.mock('../lib/requirements-api', () => ({
 const report = {
   taskId: 'task-1', projectName: 'Payments', connectedProjectId: 232,
   connectedModuleId: 42, requirementCount: 5, qtestStep: true,
+  applications: [{ label: 'Payments', value: '71' }],
 }
 
 beforeEach(() => {
@@ -36,6 +37,38 @@ beforeEach(() => {
 })
 
 afterEach(() => vi.restoreAllMocks())
+
+it('requires a project application and sends it with the reviewed upload', async () => {
+  render(<DocumentDownload {...report} applicationScope="232:1"
+    applications={[{ label: 'Selected app', value: '71' }]} />)
+  expect(screen.getByText(/This is the qTest Application field assigned to every uploaded requirement/)).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Upload to qTest' })).toBeDisabled()
+  fireEvent.change(screen.getByLabelText('Application'), { target: { value: 'Selected app' } })
+  fireEvent.click(screen.getByRole('checkbox', { name: /reviewed all requirements/ }))
+  fireEvent.click(screen.getByRole('button', { name: 'Upload to qTest' }))
+  expect(await screen.findByRole('status')).toHaveTextContent('All 5 requirements are uploaded.')
+  expect(requirementsApi.uploadQtest).toHaveBeenCalledWith(
+    'task-1', 232, null, undefined, false, false, true, true, 'Selected app',
+  )
+})
+
+it('uses the selected application as the destination for a deferred report', () => {
+  render(<DocumentDownload {...report} applicationDeferred />)
+  expect(screen.getByText('Select an application', { selector: 'dd' })).toBeVisible()
+  fireEvent.change(screen.getByLabelText('Application'), { target: { value: 'Payments' } })
+  expect(screen.getByText('Payments', { selector: 'dd' })).toBeVisible()
+  expect(screen.getByText(/It also names the new qTest folder/)).toBeVisible()
+})
+
+it('clears the reviewed selection when the qTest connection changes', () => {
+  const { rerender } = render(<DocumentDownload {...report} applicationScope="232:1" />)
+  fireEvent.change(screen.getByLabelText('Application'), { target: { value: 'Payments' } })
+  fireEvent.click(screen.getByRole('checkbox', { name: /reviewed all requirements/ }))
+  expect(screen.getByRole('button', { name: 'Upload to qTest' })).toBeEnabled()
+  rerender(<DocumentDownload {...report} applicationScope="232:2" />)
+  expect(screen.getByLabelText('Application')).toHaveValue('')
+  expect(screen.getByRole('button', { name: 'Upload to qTest' })).toBeDisabled()
+})
 
 it('offers reviewed API import directly in step 4 without another opt-in or manual controls', () => {
   render(<DocumentDownload {...report} />)
@@ -55,6 +88,7 @@ it('offers reviewed API import directly in step 4 without another opt-in or manu
 })
 
 function importViaApi() {
+  fireEvent.change(screen.getByLabelText('Application'), { target: { value: 'Payments' } })
   fireEvent.click(screen.getByRole('checkbox'))
   fireEvent.click(screen.getByRole('button', { name: 'Upload to qTest' }))
 }
@@ -84,9 +118,15 @@ it.each([null, 232])('shows qTest connection and review controls only in step 4 
   expect(screen.queryByLabelText('Connection token')).toBeNull()
   rerender(<DocumentDownload {...report} connectedProjectId={projectId}
     connectionControls={<label>Connection token<input type="password" /></label>} />)
+  const upload = screen.getByRole('region', { name: 'Upload generated requirements to qTest' })
+  const panel = upload.querySelector('.workflow-panel')
+  expect(upload.querySelectorAll('.workflow-panel')).toHaveLength(1)
+  expect(panel).toContainElement(screen.getByLabelText('Connection token'))
+  expect(panel).toContainElement(screen.getByLabelText('Application'))
+  expect(panel).toContainElement(screen.getByRole('checkbox', { name: /reviewed all requirements/ }))
+  expect(panel).toContainElement(screen.getByRole('button', { name: 'Upload to qTest' }))
   expect(within(screen.getByRole('group', { name: 'qTest connection settings' })).getByLabelText('Connection token')).toBeVisible()
-  expect(within(screen.getByRole('region', { name: 'Report review' }))
-    .getByRole('button', { name: 'Upload to qTest' })).toBeVisible()
+  expect(within(screen.getByRole('region', { name: 'Report review' })).getByRole('button', { name: 'Upload to qTest' })).toBeVisible()
   expect(requirementsApi.uploadQtest).not.toHaveBeenCalled()
 })
 
@@ -109,7 +149,7 @@ it.each([42, null])('imports using the managed module regardless of legacy desti
   expect(screen.queryByRole('table')).toBeNull()
   expect(screen.queryByText(/Created now:|Previously imported:|Remaining:/)).toBeNull()
   expect(screen.getByRole('status')).not.toHaveTextContent('REQ-1')
-  expect(requirementsApi.uploadQtest).toHaveBeenCalledExactlyOnceWith('task-1', 232, null, undefined, false, false, true, true)
+  expect(requirementsApi.uploadQtest).toHaveBeenCalledExactlyOnceWith('task-1', 232, null, undefined, false, false, true, true, 'Payments')
   expect(window.confirm).not.toHaveBeenCalled()
   expect(screen.queryByRole('progressbar')).toBeNull()
   expect(requirementsApi.openQtestBrowser).not.toHaveBeenCalled()
@@ -131,6 +171,7 @@ it('prevents API imports without a qTest connection or requirements', () => {
   expect(screen.getByRole('checkbox')).toBeDisabled()
   expect(screen.getByRole('button', { name: 'Upload to qTest' })).toBeDisabled()
   rerender(<DocumentDownload {...report} requirementCount={0} />)
+  fireEvent.change(screen.getByLabelText('Application'), { target: { value: 'Payments' } })
   fireEvent.click(screen.getByRole('checkbox'))
   expect(screen.getByRole('button', { name: 'Upload to qTest' })).toBeDisabled()
   expect(requirementsApi.uploadQtest).not.toHaveBeenCalled()
@@ -138,6 +179,7 @@ it('prevents API imports without a qTest connection or requirements', () => {
 
 it('blocks reviewed uploads while a destination change is pending', () => {
   const { rerender } = render(<DocumentDownload {...report} />)
+  fireEvent.change(screen.getByLabelText('Application'), { target: { value: 'Payments' } })
   fireEvent.click(screen.getByRole('checkbox'))
   expect(screen.getByRole('button', { name: 'Upload to qTest' })).toBeEnabled()
   rerender(<DocumentDownload {...report} destinationPending />)
@@ -289,7 +331,7 @@ it('keeps artifacts in results and shows the application-named root folder in st
   rerender(<DocumentDownload {...report} />)
   const review = screen.getByRole('region', { name: 'Report review' })
   expect(within(review).getByText('232')).toBeVisible()
-  expect(within(review).getByText('Payments', { exact: true })).toBeVisible()
+  expect(within(review).getByText('Payments', { exact: true, selector: 'dd' })).toBeVisible()
   expect(review).toHaveTextContent('directly under qTest Requirements')
   expect(review).toHaveTextContent('Retrying a report reuses its original folder')
   expect(within(review).getByText('5', { exact: true })).toBeVisible()
@@ -304,7 +346,7 @@ it('shows the confirmed destination returned by the backend for an older upload'
   render(<DocumentDownload {...report} />)
   importViaApi()
   expect(await screen.findByText('Earlier report folder')).toBeVisible()
-  expect(screen.queryByText('Payments', { exact: true })).toBeNull()
+  expect(screen.queryByText('Payments', { exact: true, selector: 'dd' })).toBeNull()
 })
 
 it('leaves downloads under user control when results mount or change', () => {

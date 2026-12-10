@@ -55,15 +55,8 @@
   .status-label[data-state="failed"] { background: #fcecec; color: var(--color-destructive); }
   .wizard-actions { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding-block: 0.75rem; padding-bottom: max(0.75rem, env(safe-area-inset-bottom)); border-top: 1px solid var(--color-border); background-color: var(--color-background); }
   .wizard-actions[data-step="0"] { position: sticky; bottom: 0; z-index: 10; justify-content: flex-end; }
-  .qtest-publish-layout { display: grid; align-items: start; gap: 1.5rem; }
-  .qtest-connection-pane { min-width: 0; display: grid; gap: 1.25rem; }
-  .qtest-review-pane { min-width: 0; display: grid; gap: 1.25rem; }
-  .qtest-pane-title { font-size: 1.125rem; font-weight: 650; line-height: 1.4; }
   @media (min-width: 40rem) {
     .workflow-panel { padding: 1.5rem; }
-  }
-  @media (min-width: 64rem) {
-    .qtest-publish-layout { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
   }
 }
 

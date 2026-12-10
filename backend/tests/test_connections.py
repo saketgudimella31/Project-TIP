@@ -681,7 +681,7 @@ def test_qtest_project_check_handles_transport_and_invalid_responses(tmp_path, m
     ("svc_tip", "jira-secret", "Basic c3ZjX3RpcDpqaXJhLXNlY3JldA=="),
 ])
 def test_jira_identity_and_story_credentials(tmp_path, monkeypatch, email, token, expected, api_version):
-    app = create_app(configured(tmp_path, jira_api_version=api_version))
+    app = create_app(configured(tmp_path, jira_api_version=api_version, jira_auth_method="auto"))
     requests = []
 
     def handler(request):
@@ -742,6 +742,111 @@ def test_jira_evidence_fetch_reuses_session_and_validates_uploads(tmp_path, monk
         assert "customfield_12345" in requests[1].url.params["fields"]
         assert all(request.method == "GET" for request in requests)
         assert all(request.headers["Authorization"] == "Bearer private-token" for request in requests)
+
+
+@pytest.mark.parametrize("legacy_url", [None, "", "   "])
+def test_preconfigured_jira_connects_and_fetches_with_account_and_bearer_token(tmp_path, monkeypatch, legacy_url):
+    for name in ("TIP_JIRA_BASE_URL", "TIP_JIRA_API_VERSION", "TIP_JIRA_AUTH_METHOD"):
+        monkeypatch.delenv(name, raising=False)
+    if legacy_url is not None:
+        monkeypatch.setenv("TIP_JIRA_BASE_URL", legacy_url)
+    config = Settings(_env_file=None, data_dir=tmp_path)
+    app = create_app(config)
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        assert request.url.host == "enterprise-jira.onefiserv.net"
+        if request.url.path.endswith("/myself"):
+            return httpx.Response(200, json={"name": "svc_tip"})
+        return httpx.Response(200, json={"key": "TIP-123", "fields": {"summary": "Display order status"}})
+
+    with TestClient(app) as client:
+        mock_http(monkeypatch, handler)
+        status = client.get("/api/v1/connections").json()
+        assert status["jira_configured"]
+        assert status["jira_base_url"] == "https://enterprise-jira.onefiserv.net"
+        assert status["jira_auth_method"] == "bearer"
+        response = client.post("/api/v1/connections/jira", json={
+            "email": "svc_tip", "token": "private-pat", "auth_method": "bearer",
+        })
+        assert response.status_code == 200, response.text
+        assert response.json()["jira_configured"] and response.json()["jira_connected"]
+        assert client.get("/api/v1/configuration").json()["jira_configured"]
+        assert "private-pat" not in response.text
+        evidence = client.post("/api/v1/connections/jira/evidence", json={"issue_keys": ["TIP-123"]})
+        assert evidence.status_code == 200, evidence.text
+        assert "Display order status" in evidence.json()["files"][0]["content"]
+        assert [request.url.path for request in requests] == [
+            "/rest/api/2/myself", "/rest/api/2/issue/TIP-123",
+        ]
+        assert all(request.method == "GET" for request in requests)
+        assert all(request.headers["Authorization"] == "Bearer private-pat" for request in requests)
+        client.delete("/api/v1/connections/jira")
+        status = client.get("/api/v1/connections").json()
+        assert not status["jira_connected"] and status["jira_configured"]
+        assert app.state.connections.gateway_settings().jira_token.get_secret_value() == ""
+
+
+def test_explicit_jira_bearer_does_not_become_basic_when_an_account_name_is_supplied(tmp_path, monkeypatch):
+    app = create_app(configured(tmp_path, jira_auth_method="auto"))
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        assert request.headers["Authorization"] == "Bearer private-pat"
+        return httpx.Response(200, json={"name": "svc_tip"} if request.url.path.endswith("/myself")
+                              else {"key": "TIP-123", "fields": {"summary": "Display order status"}})
+
+    with TestClient(app) as client:
+        mock_http(monkeypatch, handler)
+        response = client.post("/api/v1/connections/jira", json={
+            "email": "svc_tip", "token": "Bearer private-pat", "auth_method": "bearer",
+        })
+        assert response.status_code == 200, response.text
+        config = app.state.connections.gateway_settings()
+        assert config.jira_email == "svc_tip" and config.jira_auth_method == "bearer"
+        assert len(jira_stories(["TIP-123"], config, Extractor(config))) == 1
+        assert client.post("/api/v1/connections/jira/evidence", json={"issue_keys": ["TIP-123"]}).status_code == 200
+        assert len(requests) == 3
+
+
+@pytest.mark.parametrize("override", [
+    {"base_url": "https://other.example"},
+    {"api_version": "2"},
+])
+def test_jira_form_cannot_override_the_preconfigured_server(tmp_path, monkeypatch, override):
+    app = create_app(configured(tmp_path, jira_api_version="3"))
+    with TestClient(app) as client:
+        mock_http(monkeypatch, lambda request: pytest.fail("A rejected override must not send credentials"))
+        response = client.post("/api/v1/connections/jira", json={"token": "private-pat", **override})
+        assert response.status_code == 422
+        assert app.state.connections.jira is None
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 302])
+def test_jira_form_does_not_verify_denied_access_or_retry_with_basic(tmp_path, monkeypatch, status_code):
+    app = create_app(configured(tmp_path))
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(status_code, headers={"Location": "https://other.example"}, text="private-pat")
+
+    with TestClient(app) as client:
+        mock_http(monkeypatch, handler)
+        response = client.post("/api/v1/connections/jira", json={
+            "email": "svc_tip", "token": "private-pat", "auth_method": "bearer",
+        })
+        assert response.status_code == 502
+        assert f"HTTP {status_code}" in response.json()["detail"]
+        if status_code == 403:
+            assert "REST API access" in response.json()["detail"]
+        assert "private-pat" not in response.text
+        assert len(requests) == 1
+        assert requests[0].headers["Authorization"] == "Bearer private-pat"
+        assert app.state.connections.jira is None
+        assert not client.get("/api/v1/connections").json()["jira_connected"]
 
 
 def test_jira_evidence_requires_a_verified_session(tmp_path, monkeypatch):
@@ -1162,7 +1267,7 @@ def test_unreachable_connections_never_verify_or_echo_request(tmp_path, monkeypa
         assert not app.state.connections.status()[f"{service}_connected"]
 
 
-@pytest.mark.parametrize("method,email", [("basic", "user@example.com"), ("bearer", "")])
+@pytest.mark.parametrize("method,email", [("basic", "user@example.com"), ("bearer", ""), ("bearer", "svc_tip")])
 def test_configured_jira_auth_is_used_for_actual_issue_import(tmp_path, monkeypatch, method, email):
     app = create_app(configured(tmp_path, jira_auth_method=method))
     seen = []
@@ -1177,8 +1282,9 @@ def test_configured_jira_auth_is_used_for_actual_issue_import(tmp_path, monkeypa
         stories = jira_stories(["TIP-123"], config, Extractor(config))
         assert len(stories) == 1 and stories[0].externalId == "TIP-123"
         assert seen[0].headers["Authorization"] == seen[1].headers["Authorization"]
-        invalid_email = "" if email else "user@example.com"
-        assert client.post("/api/v1/connections/jira", json={"email": invalid_email, "token": "jira-private"}).status_code == 400
+        assert seen[0].headers["Authorization"].startswith("Basic " if method == "basic" else "Bearer ")
+        invalid = {"email": ""} if method == "basic" else {"auth_method": "basic", "email": "svc_tip"}
+        assert client.post("/api/v1/connections/jira", json={**invalid, "token": "jira-private"}).status_code == 400
 
 
 def test_concurrent_analysis_batches_use_their_own_request_bodies(tmp_path, monkeypatch):

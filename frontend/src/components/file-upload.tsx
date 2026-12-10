@@ -6,6 +6,7 @@ import { formatBytes } from '../lib/utils'
 interface FileUploadProps {
   id: string
   title: string
+  inputLabel?: string
   action: string
   formats?: string
   guidance?: string
@@ -22,9 +23,10 @@ interface FileUploadProps {
 }
 
 export function FileUpload({
-  id, title, action, formats, guidance, maxFileBytes, accept, folder, compact = false, showUpload = true, ribbonMode = false, children, files, icon: Icon, onChange,
+  id, title, inputLabel, action, formats, guidance, maxFileBytes, accept, folder, compact = false, showUpload = true, ribbonMode = false, children, files, icon: Icon, onChange,
 }: FileUploadProps) {
   const input = useRef<HTMLInputElement>(null)
+  const accessibleName = inputLabel ?? title
   
   if (ribbonMode) {
     return (
@@ -34,7 +36,7 @@ export function FileUpload({
           id={id}
           className="hidden"
           type="file"
-          aria-label={title}
+          aria-label={accessibleName}
           multiple
           accept={accept}
           {...(folder ? { webkitdirectory: '', directory: '' } : {})}
@@ -60,7 +62,7 @@ export function FileUpload({
             <button
               type="button"
               className="ml-1 text-muted-foreground hover:text-destructive"
-              aria-label={`Clear ${title.toLowerCase()}`}
+              aria-label={`Clear ${accessibleName.toLowerCase()}`}
               onClick={() => onChange([])}
             >
               <X className="h-3 w-3" aria-hidden="true" />
@@ -88,7 +90,7 @@ export function FileUpload({
           id={id}
           className="hidden"
           type="file"
-          aria-label={title}
+          aria-label={accessibleName}
           multiple
           accept={accept}
           {...(folder ? { webkitdirectory: '', directory: '' } : {})}
@@ -118,11 +120,11 @@ export function FileUpload({
               {files.length} {files.length === 1 ? 'file' : 'files'} / {formatBytes(files.reduce((total, file) => total + file.size, 0))}
             </p>
             <Button type="button" variant="ghost" size="sm"
-              aria-label={`Clear ${title.toLowerCase()}`} onClick={() => onChange([])}>
+              aria-label={`Clear ${accessibleName.toLowerCase()}`} onClick={() => onChange([])}>
               <X className="mr-1 h-4 w-4" aria-hidden="true" />Clear
             </Button>
           </div>
-          <ul className="max-h-32 space-y-1 overflow-y-auto text-xs text-slate-700" aria-label={`${title} files`}>
+          <ul className="max-h-32 space-y-1 overflow-y-auto text-xs text-slate-700" aria-label={`${accessibleName} files`}>
             {files.map((file, index) => (
               <li className="break-all" key={`${file.webkitRelativePath || file.name}-${index}`}>
                 {file.webkitRelativePath || file.name}

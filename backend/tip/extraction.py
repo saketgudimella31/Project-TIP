@@ -462,6 +462,19 @@ class JiraStoryError(ValueError):
     pass
 
 
+def jira_request_auth(settings: Settings) -> tuple[tuple[str, str] | None, dict[str, str]]:
+    token = settings.jira_token.get_secret_value()
+    headers = {"Accept": "application/json"}
+    if settings.jira_auth_method == "basic" or (
+        settings.jira_auth_method == "auto" and settings.jira_email
+    ):
+        if not settings.jira_email:
+            raise ValueError("The configured Jira authentication method requires an account login name")
+        return (settings.jira_email, token), headers
+    headers["Authorization"] = f"Bearer {token}"
+    return None, headers
+
+
 def jira_stories(keys: list[str], settings: Settings, extractor: Extractor) -> list[Artifact]:
     if not keys:
         return []
@@ -474,9 +487,7 @@ def jira_stories(keys: list[str], settings: Settings, extractor: Extractor) -> l
         if not re.fullmatch(r"customfield_\d+", settings.jira_acceptance_field):
             raise ValueError("TIP_JIRA_ACCEPTANCE_FIELD must identify a customfield number")
         fields.append(settings.jira_acceptance_field)
-    token = settings.jira_token.get_secret_value()
-    auth = (settings.jira_email, token) if settings.jira_email else None
-    headers = {} if auth else {"Authorization": f"Bearer {token}"}
+    auth, headers = jira_request_auth(settings)
     result = []
     with httpx.Client(timeout=30, follow_redirects=False, auth=auth, headers=headers) as client:
         for key in dict.fromkeys(key.strip().upper() for key in keys):

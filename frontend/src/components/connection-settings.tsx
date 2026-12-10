@@ -43,6 +43,7 @@ export function ConnectionSettings({
   const [message, setMessage] = useState('')
   const [failure, setFailure] = useState<{ message: string; details?: string } | null>(null)
   const statusUnavailable = status.isError || !status.data
+  const jiraAuthMethod = status.data?.jira_auth_method === 'basic' ? 'basic' : 'bearer'
   const gatewayConnected = status.data?.gateway_connected
   const qtestConnected = !statusUnavailable && status.data?.qtest_connected === true
   const qtestProject = project ?? (status.data?.qtest_project_id ? String(status.data.qtest_project_id) : '')
@@ -102,7 +103,7 @@ export function ConnectionSettings({
         ? await requirementsApi.connectGateway(key, secret)
         : service === 'qtest'
           ? await requirementsApi.connectQtest(projectId, qtestToken, moduleId)
-          : await requirementsApi.connectJira(account, jiraSecret)
+          : await requirementsApi.connectJira(account, jiraSecret, jiraAuthMethod)
       await queryClient.cancelQueries({ queryKey: ['connections'] })
       if (service === 'gateway' && data.gateway_connected) {
         verifiedGatewayFields.set(queryClient, { consumerKey: key, signingSecret: secret })
@@ -270,33 +271,35 @@ export function ConnectionSettings({
             {!statusUnavailable && status.data?.jira_connected && <CircleCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />}
             <span>{statusUnavailable ? unavailableStatus : status.data?.jira_connected ? 'Verified connection'
               : status.data?.jira_configured ? 'Ready to connect'
-                : 'Jira server not configured. Set TIP_JIRA_BASE_URL.'}</span>
+                : 'Restart the backend to load the preconfigured Jira server.'}</span>
           </p>
+          {status.data?.jira_base_url && <p className="break-all text-xs text-muted-foreground">
+            Jira server: {status.data.jira_base_url}
+          </p>}
           <div className="credential-grid">
-            {status.data?.jira_auth_method !== 'bearer' && <div className="field-group">
+            <div className="field-group">
               <Label htmlFor="jira-account">Jira service-account name</Label>
               <Input ref={jiraAccount} id="jira-account" type="text" autoComplete="off" maxLength={320}
-                required={status.data?.jira_auth_method === 'basic'} aria-describedby="jira-auth-help"
-                disabled={busy || statusUnavailable || !status.data?.jira_configured} />
-            </div>}
+                required aria-describedby="jira-auth-help"
+                disabled={busy || statusUnavailable} />
+            </div>
             <div className="field-group">
-              <Label htmlFor="jira-token">Jira API token or personal access token</Label>
+              <Label htmlFor="jira-token">{jiraAuthMethod === 'basic' ? 'Jira API token' : 'Jira bearer token'}</Label>
               <Input ref={jiraToken} id="jira-token" type="password" autoComplete="off" required maxLength={4096}
-                disabled={busy || statusUnavailable || !status.data?.jira_configured} />
+                disabled={busy || statusUnavailable} />
             </div>
           </div>
           <div className="flex flex-wrap gap-2">
             <Button type={embedded ? 'button' : 'submit'} onClick={embedded ? (event) => void connect(event, 'jira') : undefined}
-              disabled={busy || statusUnavailable || !status.data?.jira_configured}>
+              disabled={busy || statusUnavailable}>
               <KeyRound className="mr-2 h-4 w-4" aria-hidden="true" />Verify and connect
             </Button>
             {status.data?.jira_connected && <Button type="button" variant="outline" disabled={busy || statusUnavailable}
               onClick={() => void disconnect('jira')}><Unplug className="mr-2 h-4 w-4" aria-hidden="true" />Disconnect Jira</Button>}
           </div>
           <p id="jira-auth-help" className="text-xs text-muted-foreground">
-            {status.data?.jira_auth_method === 'basic' ? 'Service-account username/token authentication is configured.'
-              : status.data?.jira_auth_method === 'bearer' ? 'Bearer/PAT authentication is configured.'
-                : 'Account name is optional for Bearer/PAT authentication.'}
+            {jiraAuthMethod === 'basic' ? 'Service-account username/token authentication is configured.'
+              : 'The Bearer token authenticates your service account. Credentials stay in memory for this session.'}
           </p>
         </ConnectionForm>}
       </div>

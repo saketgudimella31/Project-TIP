@@ -142,7 +142,8 @@ For the edited file set, implementation notes, and recorded test results, see th
 [qTest change log](QTEST_CHANGELOG.md).
 
 Configure service URLs on the backend using `TIP_GATEWAY_URL` (the complete
-completion endpoint), `TIP_QTEST_BASE_URL`, and `TIP_JIRA_BASE_URL`. HTTPS is
+completion endpoint) and `TIP_QTEST_BASE_URL`. Jira uses the preconfigured
+enterprise server; `TIP_JIRA_BASE_URL` is an optional administrator override. HTTPS is
 required except for loopback test services. URLs must not contain credentials,
 query strings, or fragments. Never commit credentials or enter them in chat.
 
@@ -309,17 +310,26 @@ The supporting-evidence UI uses the existing TIP backend, not a separate Jira se
 
 | Endpoint | Request | Result |
 | --- | --- | --- |
-| `POST /api/v1/connections/jira` | `email` (account login or empty), `token` | Verifies the identity and retains credentials in process memory only. |
+| `POST /api/v1/connections/jira` | `email` (service-account login), `token`, optional `auth_method` (`bearer` or `basic`) | Verifies the identity and retains credentials and their authentication mode in process memory only. Server overrides are rejected. |
 | `POST /api/v1/connections/jira/evidence` | `issue_keys` array | Returns `files` containing a name and JSON content compatible with story uploads. |
 | `DELETE /api/v1/connections/jira` | No credentials | Clears the Jira session and invalidates in-flight fetch results. |
 | `GET /api/v1/connections` | No credentials | Returns configuration and connection flags, never tokens. |
 
-Set `TIP_JIRA_BASE_URL` in the backend environment. Select `TIP_JIRA_API_VERSION=2`
-for Jira Server/Data Center, or the appropriate `2`/`3` API for Jira Cloud. The
-existing `email` request field also accepts a service-account login name. PATs may
-be supplied raw or with a `Bearer ` prefix. Authentication mode remains controlled
-by `TIP_JIRA_AUTH_METHOD`; verification does not imply access to every issue.
-Restart the backend after changing environment settings and reconnect through the UI.
+The Jira server defaults to `https://enterprise-jira.onefiserv.net`, API v2,
+with Bearer authentication. An unset or blank legacy `TIP_JIRA_BASE_URL` uses
+this default. The popup asks only for the service-account name and token;
+the server is shown as read-only text, with no URL or deployment selector.
+Administrators can still configure another endpoint/API version through
+`TIP_JIRA_BASE_URL` and `TIP_JIRA_API_VERSION`, but requests cannot override them.
+
+The existing `email` request field accepts a service-account login name. PATs
+may be supplied raw or with a `Bearer ` prefix. Supplying a name does not
+change Bearer authentication to Basic. The UI sends an explicit `auth_method`;
+under legacy `auto` it selects Bearer, while explicit administrator Basic
+configuration remains supported. Verification and issue reads reuse the same
+mode. Verification does not imply access to every issue, and HTTP 403 does not
+trigger a fallback to Basic authentication. Restart the backend after settings
+changes and reconnect; credentials remain only in process memory.
 
 Fetch requests accept 1-20 issue keys, each at most 100 characters. Keys are
 normalized to uppercase and deduplicated. Descriptions and a configured
@@ -772,9 +782,10 @@ optional browser/Kuzu/SQL Server test or real external account was certified.
 
 ### Recovery and Operational Notes
 
-- **Missing Jira configuration**: set `TIP_JIRA_BASE_URL` in the backend process
-	or local environment file, restart, and reconnect. If the editor protects that
-	file from assistant edits, configure it directly; do not bypass the protection.
+- **Jira setup prompt after an update**: restart the backend and refresh the
+	frontend to load the preconfigured enterprise server and two-field account/token
+	form. A remaining HTTP 403 requires checking the service account's token, REST
+	API permissions, and Jira access policy; it is not a verified connection.
 - **Review-source consolidation failure**: new analyses have up to two bounded
 	review-only correction attempts. Restart after code changes and submit a new
 	analysis. Existing failed tasks are not rewritten into successful reports.

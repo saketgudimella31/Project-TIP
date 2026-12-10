@@ -111,7 +111,8 @@ export function Tasks() {
                 </span>
                 <details className="mt-2 text-xs font-normal">
                   <summary className="w-fit cursor-pointer text-primary underline underline-offset-2">Task details</summary>
-                  <p className="mt-2 break-all text-muted-foreground">Task ID: {task.task_id}</p>
+                  <p className="mt-2 break-all text-muted-foreground">Tracking reference: {task.task_id}</p>
+                  <p className="mt-1 text-muted-foreground">Use this reference to reopen the task or share it with support.</p>
                   {task.error && <p className="mt-2 whitespace-pre-wrap break-words text-destructive">{task.error}</p>}
                 </details>
               </th>

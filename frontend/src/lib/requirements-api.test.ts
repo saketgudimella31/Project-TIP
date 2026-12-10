@@ -21,7 +21,7 @@ it('uses matching typed connection/model routes and session-only qTest upload', 
   await requirementsApi.connectQtest(7, 'token')
   expect(client.post).toHaveBeenCalledWith('/connections/qtest', { project_id: 7, token: 'token' }, { timeout: 60_000 })
   await requirementsApi.connectJira('', 'pat')
-  expect(client.post).toHaveBeenCalledWith('/connections/jira', { email: '', token: 'pat' })
+  expect(client.post).toHaveBeenCalledWith('/connections/jira', { email: '', token: 'pat', auth_method: 'bearer' })
   await requirementsApi.disconnect('gateway')
   expect(client.delete).toHaveBeenCalledWith('/connections/gateway')
   await requirementsApi.uploadQtest('task', 7, null)
@@ -34,6 +34,13 @@ it('fetches supporting evidence with identifiers only and the saved service sess
   expect(await requirementsApi.fetchJiraEvidence(['TIP-123'])).toEqual(imported)
   expect(client.post).toHaveBeenLastCalledWith('/connections/jira/evidence', { issue_keys: ['TIP-123'] }, { timeout: 0 })
   expect(client.post).toHaveBeenCalledOnce()
+})
+
+it('keeps Bearer authentication explicit when a Jira service-account name is supplied', async () => {
+  await requirementsApi.connectJira('svc_tip', 'pat')
+  expect(client.post).toHaveBeenCalledExactlyOnceWith('/connections/jira', {
+    email: 'svc_tip', token: 'pat', auth_method: 'bearer',
+  })
 })
 
 it('fetches application names using the saved session and supports cancellation', async () => {

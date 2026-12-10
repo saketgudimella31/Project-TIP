@@ -81,7 +81,8 @@ Settings use the `TIP_` prefix. The loader reads `backend/.env`, then a `.env` i
 the current working directory; process environment variables take precedence.
 Environment files must remain local and uncommitted. If an editor protects an
 environment file from assistant access, edit it yourself rather than bypassing
-that protection or adding secrets/default customer addresses to source code.
+that protection. Never put credentials in source code. The enterprise Jira URL
+below is an intentional non-secret application default.
 
 | Setting | Purpose |
 | --- | --- |
@@ -90,9 +91,9 @@ that protection or adding secrets/default customer addresses to source code.
 | `TIP_GATEWAY_MODELS_FILE` | Model catalog; defaults to the bundled [model_profiles.json](tip/model_profiles.json). |
 | `TIP_REQUIRE_CONNECTION_SESSIONS` | Keep `true` for the interactive single-user workflow. |
 | `TIP_QTEST_BASE_URL` | qTest instance base URL, not a project/module URL. |
-| `TIP_JIRA_BASE_URL` | Jira instance base URL, including its context path if applicable. |
-| `TIP_JIRA_API_VERSION` | `2` or `3`; select the version supported by the Jira deployment. |
-| `TIP_JIRA_AUTH_METHOD` | `auto`, `basic`, or `bearer`. |
+| `TIP_JIRA_BASE_URL` | Defaults to `https://enterprise-jira.onefiserv.net`, including when a legacy value is blank. Administrators may override it; connection requests cannot. |
+| `TIP_JIRA_API_VERSION` | Defaults to `2` for Server/Data Center; administrators may select `3` for Cloud. Not a user input. |
+| `TIP_JIRA_AUTH_METHOD` | Defaults to `bearer`. Explicit `basic` and legacy `auto` remain supported. The UI explicitly selects Bearer under `auto`, even with an account name. |
 | `TIP_JIRA_ACCEPTANCE_FIELD` | Optional configured `customfield_<number>` containing acceptance criteria. |
 | `TIP_GRAPH_BACKEND` | `sqlite` by default; `kuzu` requires the graph extra. |
 | `TIP_EMBEDDING_PROVIDER` | `hash` by default; `sentence_transformers` requires the semantic extra. |

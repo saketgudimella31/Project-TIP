@@ -5,6 +5,7 @@ const requirementsClient = axios.create({ baseURL: '/api/v1', timeout: 30_000 })
 
 export interface AnalysisOptions {
   target_application: string
+  defer_application?: boolean
   memory_project_id?: string
   analysis_mode: 'FULL' | 'INCREMENTAL' | 'UNKNOWN'
   code_source: 'uploads' | 'repository' | 'local' | 'indexed'
@@ -57,13 +58,14 @@ export interface ConnectionStatus {
   qtest_connection_revision?: number
   jira_connected: boolean
   jira_configured: boolean
+  jira_base_url?: string
   jira_auth_method: 'auto' | 'basic' | 'bearer'
   require_connection_sessions: boolean
 }
 
 export interface QTestApplications {
   project_id: number
-  field_id: number
+  field_id: number | null
   applications: { label: string; value: string | null }[]
 }
 
@@ -162,7 +164,7 @@ export interface AnalysisTask {
   message: string
   created_at: string
   error?: string
-  metadata?: { kind?: string; target_application?: string; repo_url?: string; filename?: string }
+  metadata?: { kind?: string; target_application?: string; application_deferred?: boolean; repo_url?: string; filename?: string }
   result?: {
     analysis?: Analysis
     canonical?: {
@@ -279,8 +281,8 @@ export const requirementsApi = {
     await requirementsClient.get<QTestAccessResult>('/connections/qtest/access',
       { params: { project_id }, timeout: 90_000 })
   ).data,
-  connectJira: async (email: string, token: string) => (
-    await requirementsClient.post<ConnectionStatus>('/connections/jira', { email, token })
+  connectJira: async (email: string, token: string, auth_method: 'basic' | 'bearer' = 'bearer') => (
+    await requirementsClient.post<ConnectionStatus>('/connections/jira', { email, token, auth_method })
   ).data,
   fetchJiraEvidence: async (issue_keys: string[]) => (
     await requirementsClient.post<EvidenceImport>('/connections/jira/evidence', { issue_keys }, { timeout: 0 })
@@ -293,13 +295,14 @@ export const requirementsApi = {
     await requirementsClient.delete<ConnectionStatus>(`/connections/${service}`)
   ).data,
   modelProfiles: async () => (await requirementsClient.get<{ models: ModelProfile[] }>('/models')).data.models,
-  uploadQtest: async (taskId: string, project_id: number, _module_id?: number | null, field_mapping?: Record<string, unknown>, preserve_unmapped = false, allow_project_defaults = false, allow_observed_fields = false, omit_unmapped = false) => (
+  uploadQtest: async (taskId: string, project_id: number, _module_id?: number | null, field_mapping?: Record<string, unknown>, preserve_unmapped = false, allow_project_defaults = false, allow_observed_fields = false, omit_unmapped = false, application?: string) => (
     await requirementsClient.post<QTestUploadResult>(`/tasks/${taskId}/qtest-upload`,
       { project_id, module_id: null, confirmed: true, ...(field_mapping ? { field_mapping } : {}),
         ...(preserve_unmapped ? { preserve_unmapped: true } : {}),
         ...(allow_project_defaults ? { allow_project_defaults: true } : {}),
         ...(allow_observed_fields ? { allow_observed_fields: true } : {}),
-        ...(omit_unmapped ? { omit_unmapped: true } : {}) }, { timeout: 0 })
+        ...(omit_unmapped ? { omit_unmapped: true } : {}),
+        ...(application ? { application } : {}) }, { timeout: 0 })
   ).data,
   openQtestBrowser: async (project_id: number) => (
     await requirementsClient.post<{ message: string }>('/connections/qtest/browser', { project_id }, { timeout: 90_000 })

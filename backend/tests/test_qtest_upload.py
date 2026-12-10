@@ -203,6 +203,57 @@ def test_upload_endpoint_creates_application_folders_per_report_and_reuses_them_
     assert not any(request.method == "GET" and request.url.path.endswith("/modules") for request in requests)
 
 
+@pytest.mark.parametrize("deferred", [False, True])
+def test_upload_selected_application_is_applied_and_locked_for_retries(tmp_path, monkeypatch, deferred):
+    import importlib
+    from tip.models import APPLICATION_PENDING
+    app_module = importlib.import_module("tip.app")
+    config = Settings(_env_file=None, data_dir=tmp_path, qtest_base_url="https://qtest.example")
+    app = create_app(config)
+    report_name = APPLICATION_PENDING if deferred else "APM0001144"
+    task = app.state.store.create({"kind": "analysis", "target_application": report_name,
+                                   "application_deferred": deferred})
+    records = [requirement("REQ-1"), requirement("REQ-2")]
+    app.state.store.complete(
+        task["task_id"], {}, b"",
+        canonical_json=json.dumps({"project": {"projectName": report_name}, "requirements": records}).encode(),
+        qtest_xlsx=create_qtest_workbook({"project": {"projectName": report_name, "analysisMode": "FULL"},
+                                          "requirements": records}),
+    )
+    monkeypatch.setattr(app_module, "list_qtest_applications", lambda *args, **kwargs: {
+        "applications": [{"label": "Selected app", "value": "71"}, {"label": "Other app", "value": "72"}],
+    })
+    destinations = []
+    def destination(*args, **kwargs):
+        destinations.append(args[5])
+        return {"project_id": 71, "module_id": 42, "module_name": args[5]}
+    monkeypatch.setattr(app_module, "ensure_application_upload_module", destination)
+    captured = []
+    def upload(*args, **kwargs):
+        captured.append([record["qtest_fields"]["Application"] for record in args[5]])
+        return {"success": True, "created": [], "already_uploaded": []}
+    monkeypatch.setattr(app_module, "upload_requirements", upload)
+    with TestClient(app) as client:
+        use_qtest_server(monkeypatch, lambda request: httpx.Response(200, json={"id": 71}))
+        assert client.post("/api/v1/connections/qtest", json={"project_id": 71, "token": "synthetic-token"}).status_code == 200
+        path = f"/api/v1/tasks/{task['task_id']}/qtest-upload"
+        body = {"project_id": 71, "confirmed": True, "application": "Selected app"}
+        if deferred:
+            assert client.post(path, json={"project_id": 71, "confirmed": True}).status_code == 502
+            assert client.post(f"/api/v1/tasks/{task['task_id']}/qtest-native-upload",
+                               json={"project_id": 71, "confirmed": True}).status_code == 400
+            assert not destinations
+        assert client.post(path, json={**body, "application": "Not an active app"}).status_code == 502
+        assert not captured
+        response = client.post(path, json=body)
+        assert response.status_code == 200, response.text
+        assert captured == [["Selected app", "Selected app"]]
+        assert destinations == ["Selected app" if deferred else "APM0001144"]
+        assert client.post(path, json={**body, "application": "Other app"}).status_code == 502
+        assert client.post(path, json={"project_id": 71, "confirmed": True}).status_code == 502
+        assert len(captured) == 1
+
+
 @pytest.mark.parametrize("failure", ["timeout", "server-error", "invalid-response"])
 def test_application_folder_uncertain_creation_blocks_duplicate_retry(tmp_path, monkeypatch, failure):
     path = tmp_path / "tip.sqlite3"
@@ -535,6 +586,23 @@ def requirement(identifier, parent=None):
         "testable": True, "requirementLevel": "CHILD" if parent else "PARENT",
         "evidenceStatus": "IMPLEMENTATION_EVIDENCED", "implementationVerification": "YES",
     }
+
+
+def test_deferred_application_column_is_highlighted_red():
+    pending = "Not selected (choose during qTest upload)"
+    pending_workbook = load_workbook(io.BytesIO(create_qtest_workbook({
+        "project": {"projectName": pending, "analysisMode": "FULL"},
+        "requirements": [requirement("REQ-1")],
+    })))
+    sheet = pending_workbook["Requirements"]
+
+    for cell in (sheet["J1"], sheet["J2"]):
+        assert cell.fill.fill_type == "solid"
+        assert cell.fill.fgColor.rgb.endswith("C00000")
+        assert cell.font.color.rgb.endswith("FFFFFF")
+
+    regular = load_workbook(io.BytesIO(workbook([requirement("REQ-1")])))
+    assert regular["Requirements"]["J2"].fill.fill_type is None
 
 
 def screenshot_field_definitions():
