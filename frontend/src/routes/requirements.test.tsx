@@ -281,6 +281,7 @@ it('gives optional additional instructions their own input area and character co
   await selectModel()
   next()
   const guidance = screen.getByRole('region', { name: 'Additional instructions' })
+  expect(screen.getByRole('region', { name: 'Source' })).not.toContainElement(guidance)
   const prompt = within(guidance).getByLabelText('What should TIP focus on?')
   fireEvent.click(screen.getByRole('button', { name: 'Configure selected sources' }))
   expect(within(screen.getByRole('region', { name: 'Source inputs' })).queryByRole('textbox', {

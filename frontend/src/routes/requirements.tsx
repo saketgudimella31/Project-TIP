@@ -815,7 +815,7 @@ export function RequirementsPanel({
         !connections.data
           ?.gateway_connected
       ) {
-        return 'Verify and connect AI Gateway on the dashboard before analysis.'
+        return 'Verify and connect AI Gateway on Start Analysis before continuing.'
       }
 
       if (!selectedModel) {
@@ -1106,8 +1106,8 @@ export function RequirementsPanel({
             className="rounded border border-amber-500 p-3"
           >
             Verify and connect AI Gateway
-            on the dashboard before
-            analysis.
+            on Start Analysis before
+            continuing.
           </p>
         )}
 
@@ -1214,7 +1214,7 @@ export function RequirementsPanel({
 
             {connections.isError && (
               <ErrorNotice title="Connection status unavailable" details={errorMessage(connections.error)}>
-                <p>Return to the dashboard to check the AI Gateway connection before continuing.</p>
+                <p>Return to Start Analysis to check the AI Gateway connection before continuing.</p>
               </ErrorNotice>
             )}
 
@@ -1570,7 +1570,7 @@ export function RequirementsPanel({
 
           <div
             hidden={step !== 1}
-            className="min-w-0 space-y-6"
+            className="grid min-w-0 gap-6 lg:grid-cols-2"
           >
             <section
               aria-label="Source"
@@ -1809,46 +1809,47 @@ export function RequirementsPanel({
                   </div>
                 </DialogContent>
               </Dialog>
-                  <section
-                    aria-label="Additional instructions"
-                    className="workflow-panel space-y-4"
-                  >
-                    <h3 className="text-lg font-semibold">
-                      Additional instructions
-                    </h3>
+            </section>
 
-                    <div className="space-y-3">
-                      <div className="space-y-1">
-                        <Label htmlFor="analysis-focus">
-                          What should TIP focus on?
-                        </Label>
-                        <p id="analysis-focus-help" className="text-xs text-muted-foreground">
-                          Add any extra context or priorities for this analysis. Leave blank to use TIP's standard prompt.
-                        </p>
-                      </div>
-                      <textarea
-                        id="analysis-focus"
-                        maxLength={2000}
-                        rows={3}
-                        aria-describedby="analysis-focus-help analysis-focus-count"
-                        placeholder="Example: Prioritize payment validation and error handling."
-                        className="w-full resize-y rounded-md border border-input bg-background p-3 text-sm"
-                        value={options.focus ?? ''}
-                        onChange={(event) =>
-                          setOptions({
-                            ...options,
-                            focus: event.target.value || undefined,
-                          })
-                        }
-                      />
+            <section
+              aria-label="Additional instructions"
+              className="workflow-panel flex flex-col gap-4"
+            >
+              <h3 className="text-lg font-semibold">
+                Additional instructions
+              </h3>
 
-                      <div className="flex justify-end text-xs text-muted-foreground">
-                        <p id="analysis-focus-count">
-                          {(options.focus ?? '').length} / 2,000 characters
-                        </p>
-                      </div>
-                    </div>
-                  </section>
+              <div className="flex flex-1 flex-col gap-3">
+                <div className="space-y-1">
+                  <Label htmlFor="analysis-focus">
+                    What should TIP focus on?
+                  </Label>
+                  <p id="analysis-focus-help" className="text-xs text-muted-foreground">
+                    Add any extra context or priorities for this analysis. Leave blank to use TIP's standard prompt.
+                  </p>
+                </div>
+                <textarea
+                  id="analysis-focus"
+                  maxLength={2000}
+                  rows={3}
+                  aria-describedby="analysis-focus-help analysis-focus-count"
+                  placeholder="Example: Prioritize payment validation and error handling."
+                  className="min-h-32 w-full flex-1 resize-y rounded-md border border-input bg-background p-3 text-sm"
+                  value={options.focus ?? ''}
+                  onChange={(event) =>
+                    setOptions({
+                      ...options,
+                      focus: event.target.value || undefined,
+                    })
+                  }
+                />
+
+                <div className="flex justify-end text-xs text-muted-foreground">
+                  <p id="analysis-focus-count">
+                    {(options.focus ?? '').length} / 2,000 characters
+                  </p>
+                </div>
+              </div>
             </section>
           </div>
 

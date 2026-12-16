@@ -39,7 +39,7 @@ async function dashboard(status = disconnected, initialPath = '/', pending?: Pro
   await screen.findByRole('navigation', { name: 'Main navigation' })
   if (!pending) {
     await waitFor(() => expect(client.getQueryState(['connections'])?.status).toBe('success'))
-    if (!status.gateway_connected || initialPath === '/') await screen.findByRole('heading', { name: 'Dashboard' })
+    if (!status.gateway_connected || initialPath === '/') await screen.findByRole('heading', { name: 'Start an Analysis' })
     await waitFor(() => expect(screen.queryByText('Checking AI Gateway connection...')).toBeNull())
   }
   return { client, router, protectedPage }
@@ -49,8 +49,13 @@ it.each([false, true])('orders Requirements second and Tasks third when gateway 
   await dashboard({ ...disconnected, gateway_connected: connected })
   const navigation = screen.getByRole('navigation', { name: 'Main navigation' })
   expect(Array.from(navigation.querySelectorAll('a, button')).map((item) => item.textContent?.trim())).toEqual([
-    'Dashboard', 'Requirements', 'Tasks', 'Metrics',
+    'Start Analysis', 'Requirements', 'Tasks', 'Metrics',
   ])
+})
+
+it('shows the product name in the app header', async () => {
+  await dashboard()
+  expect(screen.getByRole('heading', { level: 1, name: 'Quality Engineering Studio' })).toBeVisible()
 })
 
 it.each(['/', '/repositories', '/tasks', '/metrics', '/requirements'])('uses a consistent full-width shell for %s', async (path) => {
@@ -62,7 +67,7 @@ it.each(['/', '/repositories', '/tasks', '/metrics', '/requirements'])('uses a c
 it('locks every other navigation tab before gateway verification', async () => {
   await dashboard()
   const navigation = within(screen.getByRole('navigation', { name: 'Main navigation' }))
-  expect(navigation.getByRole('link', { name: 'Dashboard' })).toHaveAttribute('href', '/')
+  expect(navigation.getByRole('link', { name: 'Start Analysis' })).toHaveAttribute('href', '/')
   for (const name of ['Tasks', 'Requirements', 'Metrics']) {
     expect(navigation.getByRole('button', { name })).toBeDisabled()
     expect(navigation.queryByRole('link', { name })).toBeNull()
@@ -203,7 +208,7 @@ it.each(['/repositories', '/requirements?task=report-1'])('keeps Requirements hi
   await dashboard({ ...disconnected, gateway_connected: true }, path)
   const navigation = within(screen.getByRole('navigation', { name: 'Main navigation' }))
   expect(navigation.getByRole('link', { name: 'Requirements' })).toHaveAttribute('aria-current', 'page')
-  expect(navigation.getByRole('link', { name: 'Dashboard' })).not.toHaveAttribute('aria-current')
+  expect(navigation.getByRole('link', { name: 'Start Analysis' })).not.toHaveAttribute('aria-current')
 })
 
 it('does not unlock using stale verification after a failed connection refresh', async () => {

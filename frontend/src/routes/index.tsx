@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { createFileRoute, Link } from '@tanstack/react-router'
-import { ArrowRight, Home, LockKeyhole } from 'lucide-react'
+import { ArrowRight, LockKeyhole, Play } from 'lucide-react'
 import { Button } from '../components/ui/button'
 import { errorMessage, requirementsApi } from '../lib/requirements-api'
 import { platformApi } from '../lib/platform-api'
@@ -24,7 +24,7 @@ export function Dashboard() {
   return <div className="page-frame space-y-6">
     <header className="page-header">
       <div>
-        <h2 className="page-title flex items-center gap-3"><Home className="h-7 w-7 shrink-0 text-primary" aria-hidden="true" />Dashboard</h2>
+        <h2 className="page-title flex items-center gap-3"><Play className="h-7 w-7 shrink-0 text-primary" aria-hidden="true" />Start an Analysis</h2>
         <p className="page-description">Start an analysis from source code, supporting evidence, or both.</p>
       </div>
     </header>

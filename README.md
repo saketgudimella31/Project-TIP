@@ -1,6 +1,6 @@
 # Project TIP
 
-Test Intelligence Platform is a local, single-user workspace for turning authorized
+Quality Engineering Studio is a local, single-user workspace for turning authorized
 source code and supporting evidence into reviewable requirements. It combines a
 React frontend, a FastAPI backend, local retrieval/graph services, and optional
 project/review/traceability workflows from the imported platform backend.
@@ -149,8 +149,8 @@ query strings, or fragments. Never commit credentials or enter them in chat.
 
 Keep `TIP_REQUIRE_CONNECTION_SESSIONS=true` (the default). Connection forms verify
 credentials before retaining them in backend process memory. AI Gateway connects
-on the dashboard, Jira connects in supporting evidence, and qTest connects in
-wizard Step 4 after generation. The dashboard does not show qTest authentication
+on the Start Analysis page, Jira connects in supporting evidence, and qTest connects in
+wizard Step 4 after generation. The Start Analysis page does not show qTest authentication
 or destination controls. Status responses
 contain only connection flags, the qTest project/module IDs and connection revision, and the configured Jira
 authentication method. Verified Gateway values remain masked in volatile UI
@@ -185,17 +185,17 @@ Names are cached in frontend memory for one minute per connected project/session
 and discarded when unused; no token or application catalog is persisted to browser
 storage or SQLite. Upload-time validation still applies.
 
-The dashboard remains available for connection setup. All other frontend tabs and
+The Start Analysis page remains available for connection setup. All other frontend tabs and
 direct page URLs require a freshly checked, verified AI Gateway connection.
 Pending or failed initial checks keep navigation locked; disconnects or failed
-status refreshes return protected pages to the dashboard. qTest and Jira connections
+status refreshes return protected pages to Start Analysis. qTest and Jira connections
 remain optional for navigation. This is a frontend workflow gate, not a separate
 user login system or a replacement for backend authorization.
 
 The interface uses the same full-width shell, page headings, underlined navigation,
-and status styling across Dashboard, Requirements, Tasks, and Metrics, in that order.
+and status styling across Start Analysis, Requirements, Tasks, and Metrics, in that order.
 Source Sans 3 is bundled locally; the browser does not request fonts from an external service.
-The dashboard uses large credential fields and a clear Continue action after verification.
+The Start Analysis page uses large credential fields and a clear Continue action after verification.
 Application and model settings share a compact two-column desktop layout. The
 draft-memory field is not exposed in the wizard, and the first step has no Back
 button. Source code and supporting evidence use equally sized panels and show
@@ -521,7 +521,7 @@ For API clients, include the object as `field_mapping` in the JSON body of
 `POST /api/v1/tasks/{task_id}/qtest-upload`, alongside `project_id` and
 `confirmed: true`, after reviewing the report and supplied mappings.
 The backend checks the server/project binding and populated worksheet values
-before creating anything, then uses your dashboard session to call the documented
+before creating anything, then uses the verified Gateway session to call the documented
 Create Requirement API. qTest still enforces your actual creation permissions.
 Mappings are sent only with that import request; TIP does not persist the mapping file.
 Normal duplicate protection, partial-result reporting, and Vera restrictions remain.
@@ -672,7 +672,7 @@ sends that exact deployment label, not `azure-openai-4`. A successful 5.2 reques
 does not validate other catalog models. The qTest audit log records qTest calls,
 not AI gateway failures; check the failed task and backend console instead.
 
-The dashboard contains gateway credentials only; its connection check uses the
+The Start Analysis page contains gateway credentials only; its connection check uses the
 backend default model and does not select the model for analysis. Choose the
 analysis model only in **Requirements wizard > Step 1: Application and model**, alongside
 temperature and maximum output tokens. The diagnostic API

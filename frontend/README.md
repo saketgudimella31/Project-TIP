@@ -1,6 +1,6 @@
 # TIP Frontend
 
-The React and TypeScript application for the local Test Intelligence Platform.
+The React and TypeScript application for the local Quality Engineering Studio.
 It uses Vite, TanStack Router, TanStack Query, Tailwind CSS, and Lucide icons.
 
 See the [repository guide](../README.md) for backend setup, security boundaries,
@@ -39,17 +39,17 @@ npm run dev -- --port 3001
 
 | Page | Route | Purpose |
 | --- | --- | --- |
-| Dashboard | `/` | Verify AI Gateway credentials and enter the wizard. |
+| Start Analysis | `/` | Verify AI Gateway credentials and enter the wizard. |
 | Requirements | `/repositories` | Application/model, source/evidence, and review/generate. |
 | Analysis results | `/requirements?task=<task-id>` | Poll status, cancel a running analysis, download artifacts, and upload reviewed output to qTest. |
 | Tasks | `/tasks` | Search saved task history, inspect outputs, download reports, and cancel eligible tasks. |
 | Metrics | `/metrics` | Display backend health and reported metrics. |
 
-Navigation order is Dashboard, Requirements, Tasks, Metrics. Non-dashboard pages
+Navigation order is Start Analysis, Requirements, Tasks, Metrics. Other pages
 require a freshly verified Gateway session. This is a local workflow gate, not
 multi-user authentication.
 
-The dashboard keeps the wizard's Continue action below the credential fields.
+The Start Analysis page keeps the wizard's Continue action below the credential fields.
 It stays disabled until Gateway verification succeeds.
 
 ### Requirements Wizard
@@ -73,6 +73,8 @@ It stays disabled until Gateway verification succeeds.
    server directory remains available as a code source. The dialog retains
    selected files when closed. Jira stories support local files or authenticated
    fetching by issue key. Optional guidance adds to the existing default prompt.
+   Additional instructions appears to the right of Source in an equal-width
+   panel on wide screens and stacks below Source on smaller screens.
    Shared upload limits, the combined selection count, and the processing budget
    appear once beside the Step 2 description on desktop and below it on smaller
    screens. The limits apply across both upload sections and remain visible for
@@ -108,19 +110,19 @@ in normal flow so they cannot cover input fields.
 
 ### Service Connections
 
-- **AI Gateway** is configured on the backend and verified on the dashboard.
+- **AI Gateway** is configured on the backend and verified on Start Analysis.
   An in-app confirmation explains that verification makes a small model request
   and can incur a charge. No request is sent until **Verify and connect** is
   confirmed. Confirmation dialogs focus Cancel initially, support Escape/close,
   and return focus to the action that opened them.
   A connected session shows a compact status with secondary **Change connection**
-  and **Disconnect** actions; Continue remains the primary dashboard action.
+  and **Disconnect** actions; Continue remains the primary Start Analysis action.
   Cancel changes discards unverified edits without replacing the saved session.
   Successfully verified values remain masked while navigating this browser
   session. They are held only in volatile memory outside the query cache, and
   are cleared when the backend reports disconnection. Reloading the browser
   clears the visible copies without retrieving secrets from the backend.
-- **Jira** authentication is in a popup opened from supporting evidence, not on the dashboard.
+- **Jira** authentication is in a popup opened from supporting evidence, not on Start Analysis.
   The backend preconfigures `https://enterprise-jira.onefiserv.net` with API v2
   and Bearer authentication. The popup displays the server as read-only text
   and asks only for **Jira service-account name** and **Jira bearer token**.
@@ -187,7 +189,7 @@ data remain available under **System diagnostics**.
 | --- | --- |
 | [src/main.tsx](src/main.tsx) | React application bootstrap. |
 | [src/routes/__root.tsx](src/routes/__root.tsx) | Shared shell, navigation, and Gateway session gate. |
-| [src/routes/index.tsx](src/routes/index.tsx) | Dashboard. |
+| [src/routes/index.tsx](src/routes/index.tsx) | Start Analysis page. |
 | [src/routes/repositories.tsx](src/routes/repositories.tsx) | Wizard route and navigation to results. |
 | [src/routes/requirements.tsx](src/routes/requirements.tsx) | Wizard validation, submission, and analysis results. |
 | [src/components/connection-settings.tsx](src/components/connection-settings.tsx) | Shared service connection controls. |
@@ -229,7 +231,7 @@ tests that mock those services.
 - Use the bundled Source Sans 3 font; no external font service is required.
 - Preserve readable labels, accessible names, keyboard focus, and mobile layouts.
 - Keep project IDs, module IDs, models, URLs, and connection status data-driven.
-- Do not reintroduce dashboard qTest controls or the removed saved-analysis panel.
+- Do not reintroduce qTest controls on Start Analysis or the removed saved-analysis panel.
 - Preserve explicit report review and duplicate/uncertain-upload handling.
 
 ## Troubleshooting
@@ -237,9 +239,9 @@ tests that mock those services.
 | Symptom | Check |
 | --- | --- |
 | API requests fail | Backend on port 8000, Vite proxy, and the backend Host/Origin checks. |
-| Wizard is locked | Verify the Gateway on the dashboard; refresh errors intentionally lock protected pages. |
+| Wizard is locked | Verify the Gateway on Start Analysis; refresh errors intentionally lock protected pages. |
 | Jira says it is not configured | Set the backend environment variable and restart the backend, then reconnect. Changing frontend code will not configure Jira. |
-| qTest controls are missing | Open a successfully generated analysis result; they are not dashboard controls. |
+| qTest controls are missing | Open a successfully generated analysis result; they are not on Start Analysis. |
 | Model list is empty | Backend model profiles and configuration diagnostics. Never invent model IDs in the UI. |
 | Downloads are unavailable | Check task status and error details; failed validation does not publish artifacts. |
 | A dependency audit reports issues | Review advisories before changing versions. Do not run forceful automatic upgrades as part of an unrelated UI fix. |
